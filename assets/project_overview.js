@@ -2278,13 +2278,16 @@
                     </div>
                     <div class="doc-upload-file-list" id="docUploadFileList" style="display: none;"></div>
                 </div>
+                <div class="pd-modal-foot">
+                    <button type="button" class="btn-ghost" data-document-upload-cancel>Cancel</button>
+                </div>
             </div>
         `;
         document.body.appendChild(modal);
         return modal;
     }
 
-    function uploadDocumentFile(file, projectId, onProgress, targetFilename = null, folderName = null) {
+    function uploadDocumentFile(file, projectId, onProgress, targetFilename = null, folderName = null, signal = null) {
         return new Promise((resolve, reject) => {
             const finalName = targetFilename || file.name;
             const form = new FormData();
@@ -2292,6 +2295,7 @@
             if (folderName) form.append('folder_name', folderName);
             form.append('file', file, finalName);
             const xhr = new XMLHttpRequest();
+            const abort = () => xhr.abort();
             xhr.open('POST', '../api/project_document_takeoff.php');
             xhr.setRequestHeader('Accept', 'application/json');
             xhr.upload.onprogress = event => {
@@ -2304,6 +2308,14 @@
                 else reject(new Error(result?.message || `Upload failed (HTTP ${xhr.status || 0}).`));
             };
             xhr.onerror = () => reject(new Error('Connection error.'));
+            xhr.onabort = () => reject(new DOMException('Upload canceled.', 'AbortError'));
+            // Once the server has the file, wait for its result so completed uploads remain visible.
+            xhr.upload.onload = xhr.onloadend = () => signal?.removeEventListener('abort', abort);
+            if (signal?.aborted) {
+                reject(new DOMException('Upload canceled.', 'AbortError'));
+                return;
+            }
+            signal?.addEventListener('abort', abort, { once: true });
             xhr.send(form);
         });
     }
@@ -2312,6 +2324,9 @@
         const rawIncoming = Array.from(files || []);
         if (!rawIncoming.length || isAddingFiles) return;
         isAddingFiles = true;
+        const controller = new AbortController();
+        let uploadModal;
+        let cancelButton;
 
         try {
             const incoming = [];
@@ -2345,7 +2360,8 @@
             });
 
             const projectId = Number(window.ProjectState?.projectId || 0);
-            const modal = ensureDocumentUploadModal();
+            const modal = uploadModal = ensureDocumentUploadModal();
+            cancelButton = modal.querySelector('[data-document-upload-cancel]');
             const modalHeading = modal.querySelector('#docUploadModalHeading');
             const modalIcon = modal.querySelector('#docUploadModalIcon');
             const modalCounter = modal.querySelector('#docUploadModalCounter');
@@ -2356,6 +2372,14 @@
             const progressBar = modal.querySelector('#docUploadProgressBar');
             const statusText = modal.querySelector('#docUploadStatusText');
             const fileListEl = modal.querySelector('#docUploadFileList');
+            if (cancelButton) {
+                cancelButton.disabled = false;
+                cancelButton.onclick = () => {
+                    cancelButton.disabled = true;
+                    if (modalHeading) modalHeading.textContent = 'Canceling Upload...';
+                    controller.abort();
+                };
+            }
 
             const setModalProgress = (pct, statusMsg = null) => {
                 const clamped = Math.max(0, Math.min(100, Math.round(pct)));
@@ -2408,6 +2432,7 @@
             const effectiveCategory = category || (activeDisciplineGroup ? 'Drawings' : null);
 
             for (let index = 0; index < uploadEntries.length; index++) {
+                if (controller.signal.aborted) break;
                 const { file, resolvedName } = uploadEntries[index];
                 const ext = String(resolvedName.split('.').pop() || '').toLowerCase();
                 const isPdf = ext === 'pdf';
@@ -2457,6 +2482,7 @@
                     setModalProgress(60, `Processing ${resolvedName}...`);
                     if (itemStatusEl) itemStatusEl.textContent = '60%';
                     await new Promise(r => setTimeout(r, 120));
+                    if (controller.signal.aborted) break;
                     sessionFiles.set(id, file);
                     sessionFileUrls.set(id, URL.createObjectURL(file));
                     localDocuments.push({
@@ -2486,7 +2512,7 @@
                         const filePct = Math.max(0, Math.min(100, Math.round(percent)));
                         setModalProgress(filePct, `Uploading ${resolvedName}... (${completed + 1} of ${uploadEntries.length})`);
                         if (itemStatusEl) itemStatusEl.textContent = `${filePct}%`;
-                    }, resolvedName, targetFolderName);
+                    }, resolvedName, targetFolderName, controller.signal);
                     const storedId = Number(stored.id);
                     const finalStoredName = resolvedName || stored.filename || file.name;
                     const docStateId = `existing-legacy_file-${storedId}`;
@@ -2514,6 +2540,7 @@
                     }
                     if (itemStatusEl) itemStatusEl.innerHTML = '<i class="fas fa-check" style="color:#10b981;"></i> 100%';
                 } catch (error) {
+                    if (error.name === 'AbortError') break;
                     errors.push({ filename: resolvedName, message: error.message || 'Upload failed.' });
                     if (itemRowEl) {
                         itemRowEl.classList.remove('is-active');
@@ -2527,21 +2554,24 @@
             if (firstAddedId) selectedDocumentsId = firstAddedId;
             persistLocalDocuments();
             syncDocumentsToProjectState();
+            if (cancelButton) cancelButton.disabled = true;
 
-            setModalProgress(100, errors.length ? `${succeeded} uploaded, ${errors.length} failed` : `${succeeded} document${succeeded === 1 ? '' : 's'} uploaded & synced with Takeoff (100%)`);
-            if (modalHeading) {
-                modalHeading.textContent = errors.length ? 'Upload Finished with Issues' : 'Upload Complete';
-            }
-            if (modalIcon && !errors.length) {
-                modalIcon.className = 'fas fa-circle-check doc-upload-modal-icon';
-                modalIcon.style.color = '#10b981';
-            }
-            if (modalCounter) {
-                modalCounter.textContent = `${completed} / ${uploadEntries.length}`;
-            }
+            if (!controller.signal.aborted) {
+                setModalProgress(100, errors.length ? `${succeeded} uploaded, ${errors.length} failed` : `${succeeded} document${succeeded === 1 ? '' : 's'} uploaded & synced with Takeoff (100%)`);
+                if (modalHeading) {
+                    modalHeading.textContent = errors.length ? 'Upload Finished with Issues' : 'Upload Complete';
+                }
+                if (modalIcon && !errors.length) {
+                    modalIcon.className = 'fas fa-circle-check doc-upload-modal-icon';
+                    modalIcon.style.color = '#10b981';
+                }
+                if (modalCounter) {
+                    modalCounter.textContent = `${completed} / ${uploadEntries.length}`;
+                }
 
-            // Hold the modal at 100% for 2 seconds before disappearing so fast uploads don't flash
-            await new Promise(resolve => setTimeout(resolve, UPLOAD_MODAL_HOLD_MS));
+                // Hold the modal at 100% for 2 seconds before disappearing so fast uploads don't flash
+                await new Promise(resolve => setTimeout(resolve, UPLOAD_MODAL_HOLD_MS));
+            }
             modal.classList.remove('open');
 
             // Render Documents list after modal closes so upload animation & Takeoff sync never compete in parallel
@@ -2553,6 +2583,9 @@
                 window._pendingTakeoffSync = false;
             }
 
+            if (controller.signal.aborted) {
+                showToast(succeeded ? `Upload canceled. ${succeeded} completed file(s) kept.` : 'Upload canceled.', 'info');
+            }
             if (unsupportedFiles.length || errors.length) {
                 const messages = [];
                 if (unsupportedFiles.length) {
@@ -2571,6 +2604,8 @@
                 });
             }
         } finally {
+            if (cancelButton) cancelButton.onclick = null;
+            uploadModal?.classList.remove('open');
             isAddingFiles = false;
         }
     }

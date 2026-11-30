@@ -2245,6 +2245,9 @@ $state = [
                 </div>
                 <div class="doc-upload-file-list" id="docUploadFileList" style="display: none;"></div>
             </div>
+            <div class="pd-modal-foot">
+                <button type="button" class="btn-ghost" data-document-upload-cancel>Cancel</button>
+            </div>
         </div>
     </div>
 
@@ -2697,13 +2700,14 @@ $state = [
 
         const MAX_PROJECT_FILE_BYTES = 10737418240;
 
-        function uploadProjectFile(file, onProgress) {
+        function uploadProjectFile(file, onProgress, signal) {
             return new Promise((resolve, reject) => {
                 const fd = new FormData();
                 fd.append('action', 'upload_file');
                 fd.append('project_id', ProjectState.projectId);
                 fd.append('file', file, file.name);
                 const xhr = new XMLHttpRequest();
+                const abort = () => xhr.abort();
                 xhr.open('POST', '../api/api.php');
                 xhr.upload.onprogress = event => {
                     if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
@@ -2715,6 +2719,9 @@ $state = [
                     else reject(new Error(result?.msg || `Upload failed (HTTP ${xhr.status || 0}).`));
                 };
                 xhr.onerror = () => reject(new Error('Connection error.'));
+                xhr.onabort = () => reject(new DOMException('Upload canceled.', 'AbortError'));
+                xhr.upload.onload = xhr.onloadend = () => signal.removeEventListener('abort', abort);
+                signal.addEventListener('abort', abort, { once: true });
                 xhr.send(fd);
             });
         }
@@ -2742,17 +2749,29 @@ $state = [
             if (!validFiles.length) return;
 
             const modal = document.getElementById('pdDocumentUploadModal');
+            if (modal?.classList.contains('open')) return;
+            const controller = new AbortController();
+            const cancelButton = modal?.querySelector('[data-document-upload-cancel]');
             const label = document.getElementById('docUploadFileName');
             const count = document.getElementById('docUploadModalCounter');
             const percentEl = document.getElementById('docUploadFilePercent');
             const bar = document.getElementById('docUploadProgressBar');
             const statusText = document.getElementById('docUploadStatusText');
+            if (cancelButton) {
+                cancelButton.disabled = false;
+                cancelButton.onclick = () => {
+                    cancelButton.disabled = true;
+                    if (statusText) statusText.textContent = 'Canceling upload...';
+                    controller.abort();
+                };
+            }
             if (modal) modal.classList.add('open');
 
             const errors = [];
             let completed = 0;
             let succeeded = 0;
             for (const file of validFiles) {
+                if (controller.signal.aborted) break;
                 if (label) label.textContent = file.name;
                 if (count) count.textContent = `${completed + 1} / ${validFiles.length}`;
                 if (percentEl) percentEl.textContent = '0%';
@@ -2766,23 +2785,30 @@ $state = [
                     await uploadProjectFile(file, percent => {
                         if (percentEl) percentEl.textContent = `${percent}%`;
                         if (bar) bar.style.width = `${percent}%`;
-                    });
+                    }, controller.signal);
                     if (percentEl) percentEl.textContent = '100%';
                     if (bar) bar.style.width = '100%';
                     succeeded++;
                 } catch (error) {
+                    if (error.name === 'AbortError') break;
                     errors.push({ filename: file.name, message: error.message || 'Upload failed.' });
                 }
                 completed++;
             }
-            if (bar) bar.style.width = '100%';
-            if (percentEl) percentEl.textContent = '100%';
-            if (statusText) statusText.textContent = errors.length ? `${succeeded} uploaded, ${errors.length} failed` : 'Upload completed';
-            await new Promise(r => setTimeout(r, 2000));
+            if (cancelButton) {
+                cancelButton.disabled = true;
+                cancelButton.onclick = null;
+            }
+            if (!controller.signal.aborted) {
+                if (bar) bar.style.width = '100%';
+                if (percentEl) percentEl.textContent = '100%';
+                if (statusText) statusText.textContent = errors.length ? `${succeeded} uploaded, ${errors.length} failed` : 'Upload completed';
+                await new Promise(r => setTimeout(r, 2000));
+            }
             if (modal) modal.classList.remove('open');
             if (errors.length) {
                 alert(errors.map(e => `${e.filename}: ${e.message}`).join('\n'));
-            } else {
+            } else if (!controller.signal.aborted || succeeded > 0) {
                 location.reload();
             }
         });
