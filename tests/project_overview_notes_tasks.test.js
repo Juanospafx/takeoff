@@ -96,6 +96,27 @@ test('users contract keeps ProjectState estimators and supports runtime replacem
     assert.match(harness.document.getElementById('modalTaskAssignee').textContent, /Replacement Estimator/);
 });
 
+test('overview shows estimators separately from task assignees and keeps a cleared estimator blank', () => {
+    const harness = createHarness({ availableEstimators: [
+        { id: 1, name: 'Ana Rivera', role: 'Lead' },
+        { id: 2, name: 'Luis Pérez', role: 'Estimator' }
+    ] });
+    const { document, controller } = harness;
+    document.defaultView.ProjectState.availableAssignees = [
+        ...document.defaultView.ProjectState.availableEstimators,
+        { id: 3, name: 'Luz Ortiz', role: 'Coordinator' }
+    ];
+    const select = document.getElementById('poEstimator');
+    select.value = '';
+    controller.loadSystemUsers();
+    assert.deepEqual(Array.from(select.options, option => option.value), ['', 'Ana Rivera', 'Luis Pérez']);
+    assert.equal(select.value, '');
+    assert.match(document.getElementById('modalTaskAssignee').textContent, /Luz Ortiz/);
+    document.defaultView.ProjectState.availableEstimators = [];
+    controller.loadSystemUsers();
+    assert.equal(select.options.length, 1);
+});
+
 test('dashboard loads the extracted classic module before overview with filemtime cache keys', () => {
     const root = path.resolve(__dirname, '..');
     const dashboard = fs.readFileSync(path.join(root, 'pages/project_dashboard.php'), 'utf8');

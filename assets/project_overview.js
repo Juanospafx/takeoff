@@ -97,7 +97,7 @@
         const existingMeta = window.ProjectState?.projectMeta || {};
         const metadata = {
             ...existingMeta,
-            estimator: $('poEstimator')?.value || existingMeta.estimator || 'Juan Estevez',
+            estimator: $('poEstimator')?.value ?? existingMeta.estimator ?? '',
             measurement_system: $('poMeasurementSystem')?.value || existingMeta.measurement_system || 'US',
             estimate_pricing: $('poEstimatePricing')?.value || existingMeta.estimate_pricing || 'Unlocked',
             office: $('poOffice')?.value || existingMeta.office || '',
@@ -229,7 +229,7 @@
                         `<div class="g-announcement-highlight-box">
                                 <strong>Stage:</strong> ${escapeHtml(statusLabel())}<br>
                                 <strong>Due Date:</strong> ${escapeHtml(dueLabel())}<br>
-                                <strong>Estimator:</strong> ${escapeHtml($('poEstimator')?.value || 'Isaac Diaz')}
+                                <strong>Estimator:</strong> ${escapeHtml($('poEstimator')?.value || 'Unassigned')}
                              </div>`,
                     primaryText: 'Continue'
                 });

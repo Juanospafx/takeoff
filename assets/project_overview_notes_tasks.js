@@ -5,19 +5,6 @@
 })(typeof window !== 'undefined' ? window : globalThis, function () {
     'use strict';
 
-    const DEFAULT_USERS = [
-        { id: 1, name: 'Isaac Diaz', role: 'Lead Estimator', initials: 'ID', avatarColor: '#5b4364' },
-        { id: 2, name: 'Juan Estevez', role: 'Chief Estimator', initials: 'JE', avatarColor: '#1d5cc9' },
-        { id: 3, name: 'Carlos Rodriguez', role: 'Project Manager', initials: 'CR', avatarColor: '#059669' },
-        { id: 4, name: 'Sarah Jenkins', role: 'Senior Estimator', initials: 'SJ', avatarColor: '#d97706' },
-        { id: 5, name: 'Michael Chang', role: 'Civil Estimator', initials: 'MC', avatarColor: '#0284c7' },
-        { id: 6, name: 'Elena Rostova', role: 'Electrical Estimator', initials: 'ER', avatarColor: '#7c3aed' },
-        { id: 7, name: 'David Miller', role: 'Mechanical Estimator', initials: 'DM', avatarColor: '#059669' },
-        { id: 8, name: 'Amanda Brooks', role: 'Commercial Estimator', initials: 'AB', avatarColor: '#ea580c' },
-        { id: 9, name: 'Marcus Vance', role: 'Structural Estimator', initials: 'MV', avatarColor: '#dc2626' },
-        { id: 10, name: 'Ana Lopez', role: 'Estimating Coordinator', initials: 'AL', avatarColor: '#d97706' }
-    ];
-
     function create(dependencies = {}) {
         const state = dependencies.state || {};
         const dom = dependencies.dom || {};
@@ -36,7 +23,8 @@
         const now = environment.now || (() => Date.now());
         let contextMenuTarget = null;
         let bindingsReady = false;
-        let systemUsers = DEFAULT_USERS.map(user => ({ ...user }));
+        let assignees = [];
+        let estimators = [];
 
         function renderNotes() {
             const list = $('overviewNotesList');
@@ -214,9 +202,9 @@
         }
 
         function loadSystemUsers() {
-            if (windowRef.ProjectState && Array.isArray(windowRef.ProjectState.availableEstimators) && windowRef.ProjectState.availableEstimators.length) {
-                systemUsers = windowRef.ProjectState.availableEstimators;
-            }
+            const project = windowRef.ProjectState || {};
+            estimators = Array.isArray(project.availableEstimators) ? project.availableEstimators : [];
+            assignees = Array.isArray(project.availableAssignees) ? project.availableAssignees : estimators;
             populateAssigneeSelector();
             populateEstimatorSelector();
         }
@@ -225,11 +213,11 @@
             const select = $('modalTaskAssignee');
             if (!select) return;
             const current = (selectedAssignee || select.value || '').trim();
-            select.innerHTML = '<option value="">-- Choose an Assignee --</option>' + systemUsers.map(user => {
+            select.innerHTML = '<option value="">-- Choose an Assignee --</option>' + assignees.map(user => {
                 const selected = current && (current === user.name || current.toLowerCase() === user.name.toLowerCase()) ? 'selected' : '';
                 return `<option value="${escapeHtml(user.name)}" ${selected}>${escapeHtml(user.name)} (${escapeHtml(user.role || 'Member')})</option>`;
             }).join('');
-            if (current && !systemUsers.some(user => user.name.toLowerCase() === current.toLowerCase())) {
+            if (current && !assignees.some(user => user.name.toLowerCase() === current.toLowerCase())) {
                 const option = documentRef.createElement('option');
                 option.value = current;
                 option.textContent = `${current} (Custom)`;
@@ -241,12 +229,12 @@
         function populateEstimatorSelector(selectedEstimator = null) {
             const select = $('poEstimator');
             if (!select) return;
-            const current = (selectedEstimator !== null ? selectedEstimator : (select.value || select.dataset.initialValue || '')).trim();
-            select.innerHTML = '<option value="">-- Select an Estimator --</option>' + systemUsers.map(user => {
+            const current = (selectedEstimator ?? select.value).trim();
+            select.innerHTML = '<option value="">-- Select an Estimator --</option>' + estimators.map(user => {
                 const selected = current && (current === user.name || current.toLowerCase() === user.name.toLowerCase()) ? 'selected' : '';
                 return `<option value="${escapeHtml(user.name)}" ${selected}>${escapeHtml(user.name)} (${escapeHtml(user.role || 'Estimator')})</option>`;
             }).join('');
-            if (current && current !== 'Unassigned' && !systemUsers.some(user => user.name.toLowerCase() === current.toLowerCase())) {
+            if (current && current !== 'Unassigned' && !estimators.some(user => user.name.toLowerCase() === current.toLowerCase())) {
                 const option = documentRef.createElement('option');
                 option.value = current;
                 option.textContent = `${current} (Custom)`;
@@ -389,9 +377,9 @@
             });
         }
 
-        function getUsers() { return systemUsers; }
+        function getUsers() { return estimators; }
         function setUsers(list) {
-            if (Array.isArray(list)) systemUsers = list;
+            if (Array.isArray(list)) estimators = assignees = list;
             populateAssigneeSelector();
             populateEstimatorSelector();
         }

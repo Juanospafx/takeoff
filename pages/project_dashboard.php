@@ -196,7 +196,7 @@ if (!$project && $isDraftProject) {
         'country' => '',
         'bid_due_at' => '',
         'metadata_json' => json_encode([
-            'estimator' => 'Juan Estevez',
+            'estimator' => '',
             'measurement_system' => 'US',
             'estimate_pricing' => 'Unlocked',
             'office' => '',
@@ -698,54 +698,53 @@ if ($projectId > 0 && dash_table_exists($pdo, 'proposals')) {
     $proposals = $stmt->fetchAll(PDO::FETCH_ASSOC);
 }
 
-$estimatorName = 'Unassigned';
-if (!empty($project['estimator_id']) && dash_table_exists($pdo, 'estimators')) {
-    $stmt = $pdo->prepare("SELECT display_name FROM estimators WHERE id = ? LIMIT 1");
-    $stmt->execute([(int) $project['estimator_id']]);
-    $estimatorName = $stmt->fetchColumn() ?: 'Unassigned';
-}
-
+$isEstimatorName = static function (string $name): bool {
+    return $name !== '' && strcasecmp($name, 'Unassigned') !== 0
+        && !preg_match('/^sso(?:_|[ -]+(?:admin|estimator|viewer|user)(?:$|\s))/i', $name);
+};
+$estimatorNameKey = static fn(string $name): string => function_exists('mb_strtolower')
+    ? mb_strtolower($name, 'UTF-8') : strtolower($name);
 $availableEstimators = [];
-if (dash_table_exists($pdo, 'estimators')) {
-    try {
-        $stmt = $pdo->query("SELECT id, display_name AS name, trade AS role FROM estimators WHERE deleted_at IS NULL ORDER BY display_name ASC");
-        $availableEstimators = $stmt ? $stmt->fetchAll(PDO::FETCH_ASSOC) : [];
-    } catch (Throwable $e) {
+$availableAssignees = [];
+$directoryNames = [];
+if (dash_table_exists($pdo, 'company_setting_users')) {
+    $directory = $pdo->query("SELECT id, display_name AS name, role_name AS role, status, estimator_flag
+        FROM company_setting_users WHERE deleted_at IS NULL ORDER BY display_name, id")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($directory as $member) {
+        $name = trim((string) $member['name']);
+        if (!$isEstimatorName($name)) continue;
+        $key = $estimatorNameKey($name);
+        $directoryNames[$key] = true;
+        if (strcasecmp(trim((string) $member['status']), 'Active') !== 0) continue;
+        $person = ['id' => (int) $member['id'], 'name' => $name, 'role' => $member['role']];
+        $availableAssignees[$key] = $person;
+        if ((int) $member['estimator_flag'] === 1) $availableEstimators[$key] = $person;
     }
-}
-if (dash_table_exists($pdo, 'users')) {
-    try {
-        $stmt = $pdo->query("SELECT id, username AS name, role FROM users ORDER BY username ASC");
-        $uRows = $stmt ? $stmt->fetchAll(PDO::FETCH_ASSOC) : [];
-        $existing = array_map(fn($e) => strtolower(trim($e['name'])), $availableEstimators);
-        foreach ($uRows as $ur) {
-            if (!in_array(strtolower(trim($ur['name'])), $existing, true)) {
-                $availableEstimators[] = [
-                    'id' => (int) $ur['id'],
-                    'name' => $ur['name'],
-                    'role' => ucfirst($ur['role'] ?? 'Member')
-                ];
-            }
-        }
-    } catch (Throwable $e) {
-    }
-}
-if (empty($availableEstimators)) {
-    $availableEstimators = [
-        ['id' => 1, 'name' => 'Isaac Diaz', 'role' => 'Lead Estimator'],
-        ['id' => 2, 'name' => 'Juan Estevez', 'role' => 'Chief Estimator'],
-        ['id' => 3, 'name' => 'Carlos Rodriguez', 'role' => 'Project Manager'],
-        ['id' => 4, 'name' => 'Sarah Jenkins', 'role' => 'Senior Estimator'],
-        ['id' => 5, 'name' => 'Michael Chang', 'role' => 'Civil Estimator'],
-        ['id' => 6, 'name' => 'Elena Rostova', 'role' => 'Electrical Estimator'],
-        ['id' => 7, 'name' => 'David Miller', 'role' => 'Mechanical Estimator'],
-        ['id' => 8, 'name' => 'Amanda Brooks', 'role' => 'Commercial Estimator'],
-        ['id' => 9, 'name' => 'Marcus Vance', 'role' => 'Structural Estimator'],
-        ['id' => 10, 'name' => 'Ana Lopez', 'role' => 'Estimating Coordinator']
-    ];
 }
 
-$estimatorName = $projectMeta['estimator'] ?? $estimatorName;
+$legacyEstimatorName = '';
+if (dash_table_exists($pdo, 'estimators')) {
+    $legacy = $pdo->query("SELECT id, display_name AS name, trade AS role, active
+        FROM estimators WHERE deleted_at IS NULL ORDER BY display_name, id")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($legacy as $person) {
+        $name = trim((string) $person['name']);
+        if (!$isEstimatorName($name)) continue;
+        if ((int) $person['id'] === (int) ($project['estimator_id'] ?? 0)) $legacyEstimatorName = $name;
+        $key = $estimatorNameKey($name);
+        if ((int) $person['active'] !== 1 || isset($directoryNames[$key])) continue;
+        $person['name'] = $name;
+        unset($person['active']);
+        $availableEstimators[$key] = $person;
+        $availableAssignees[$key] = $person;
+    }
+}
+ksort($availableEstimators, SORT_NATURAL);
+ksort($availableAssignees, SORT_NATURAL);
+$availableEstimators = array_values($availableEstimators);
+$availableAssignees = array_values($availableAssignees);
+$estimatorName = trim((string) ($projectMeta['estimator'] ?? $legacyEstimatorName));
+if (!$isEstimatorName($estimatorName)) $estimatorName = '';
+
 $measurementSystem = $projectMeta['measurement_system'] ?? 'US';
 $estimatePricing = $projectMeta['estimate_pricing'] ?? 'Unlocked';
 $projectOffice = $projectMeta['office'] ?? '';
@@ -852,6 +851,7 @@ $state = [
     ],
     'proposalDraft' => $proposals[0] ?? null,
     'availableEstimators' => $availableEstimators,
+    'availableAssignees' => $availableAssignees,
 ];
 ?>
 <!doctype html>
