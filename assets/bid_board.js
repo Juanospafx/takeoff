@@ -1586,7 +1586,7 @@
                 project_template_id: templateId || null,
                 status: statusCode,
                 metadata_json: JSON.stringify({
-                    estimator: 'Juan Estevez',
+                    estimator: '',
                     measurement_system: 'US',
                     estimate_pricing: 'Unlocked',
                     notes: [],

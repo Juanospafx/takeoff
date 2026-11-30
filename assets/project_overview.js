@@ -95,9 +95,11 @@
         const dueTime = $('poDueTime')?.value || '';
         const bidDueAt = dueDate ? `${dueDate} ${dueTime || '00:00'}:00` : '';
         const existingMeta = window.ProjectState?.projectMeta || {};
+        const estimatorSelect = $('poEstimator');
         const metadata = {
             ...existingMeta,
-            estimator: $('poEstimator')?.value ?? existingMeta.estimator ?? '',
+            estimator: !estimatorSelect || estimatorSelect.dataset.hubDirectoryUnavailable === 'true'
+                ? (existingMeta.estimator ?? '') : estimatorSelect.value,
             measurement_system: $('poMeasurementSystem')?.value || existingMeta.measurement_system || 'US',
             estimate_pricing: $('poEstimatePricing')?.value || existingMeta.estimate_pricing || 'Unlocked',
             office: $('poOffice')?.value || existingMeta.office || '',

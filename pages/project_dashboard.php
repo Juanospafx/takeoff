@@ -773,6 +773,11 @@ $hubDirectoryUnavailable = $useHubDirectory && $hubUsers === null;
 if ($useHubDirectory) $availableEstimators = $hubUsers ?? [];
 $estimatorName = trim((string) ($projectMeta['estimator'] ?? $legacyEstimatorName));
 if (!$isEstimatorName($estimatorName)) $estimatorName = '';
+if ($useHubDirectory && !in_array($estimatorNameKey($estimatorName), array_map(
+    static fn(array $user): string => $estimatorNameKey($user['name']), $availableEstimators
+), true)) {
+    $estimatorName = '';
+}
 
 $measurementSystem = $projectMeta['measurement_system'] ?? 'US';
 $estimatePricing = $projectMeta['estimate_pricing'] ?? 'Unlocked';
@@ -1329,8 +1334,8 @@ $state = [
                                                     <?= !empty($est['role']) ? '(' . htmlspecialchars($est['role']) . ')' : '' ?>
                                                 </option>
                                             <?php endforeach; ?>
-                                            <?php if (!empty($estimatorName) && $estimatorName !== 'Unassigned' && !in_array(strtolower(trim($estimatorName)), array_map(fn($u) => strtolower(trim($u['name'])), $availableEstimators))): ?>
-                                                <option value="<?= htmlspecialchars($estimatorName) ?>" selected <?= $useHubDirectory ? 'disabled' : '' ?>>
+                                            <?php if (!$useHubDirectory && $estimatorName !== '' && !in_array(strtolower(trim($estimatorName)), array_map(fn($u) => strtolower(trim($u['name'])), $availableEstimators))): ?>
+                                                <option value="<?= htmlspecialchars($estimatorName) ?>" selected>
                                                     <?= htmlspecialchars($estimatorName) ?> (Custom)
                                                 </option>
                                             <?php endif; ?>

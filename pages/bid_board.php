@@ -340,8 +340,7 @@ $readOnly = !$canWrite;
                                         <span class="bb-status-pill-label">TO DO</span>
                                     </div>
                                     <div class="bb-preview-estimator">
-                                        <span class="bb-preview-avatar">JE</span>
-                                        <span>Juan Estevez</span>
+                                        <span>Unassigned</span>
                                     </div>
                                 </div>
                             </div>

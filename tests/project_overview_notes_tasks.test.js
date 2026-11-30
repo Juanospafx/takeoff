@@ -117,6 +117,19 @@ test('overview shows estimators separately from task assignees and keeps a clear
     assert.equal(select.options.length, 1);
 });
 
+test('a saved name outside Hub does not become a custom estimator option', () => {
+    const { document, controller } = createHarness({ availableEstimators: [
+        { id: '7', name: 'Existing Hub User', role: '' }
+    ] });
+    const select = document.getElementById('poEstimator');
+    select.dataset.hubDirectory = 'true';
+    controller.loadSystemUsers();
+    assert.deepEqual(Array.from(select.options, option => option.value), ['', 'Existing Hub User']);
+    assert.equal(select.value, '');
+    controller.populateEstimatorSelector('Existing Hub User');
+    assert.equal(select.value, 'Existing Hub User');
+});
+
 test('dashboard loads the extracted classic module before overview with filemtime cache keys', () => {
     const root = path.resolve(__dirname, '..');
     const dashboard = fs.readFileSync(path.join(root, 'pages/project_dashboard.php'), 'utf8');

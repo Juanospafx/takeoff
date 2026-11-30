@@ -589,7 +589,7 @@ class ProjectEstimateExcelService
                 $pdo->prepare("UPDATE takeoff_layers SET deleted_at = CURRENT_TIMESTAMP WHERE project_id = ?")->execute([$projectId]);
                 $pdo->prepare("UPDATE estimates SET deleted_at = CURRENT_TIMESTAMP WHERE project_id = ?")->execute([$projectId]);
             } else {
-                $meta = json_encode(['is_template' => true, 'estimator' => 'Juan Estevez', 'measurement_system' => 'US', 'estimate_pricing' => 'Unlocked'], JSON_UNESCAPED_SLASHES);
+                $meta = json_encode(['is_template' => true, 'estimator' => '', 'measurement_system' => 'US', 'estimate_pricing' => 'Unlocked'], JSON_UNESCAPED_SLASHES);
                 $pdo->prepare("INSERT INTO projects (name, description, status, metadata_json) VALUES (?, ?, 'templates', ?)")
                     ->execute([$tplName, "Imported from {$tplName}.xlsx (Cost Catalog synced)", $meta]);
                 $projectId = (int)$pdo->lastInsertId();
@@ -1683,7 +1683,7 @@ class ProjectEstimateExcelService
         $pdo->beginTransaction();
         try {
             $meta = [
-                'estimator' => 'Juan Estevez',
+                'estimator' => '',
                 'measurement_system' => 'US',
                 'estimate_pricing' => 'Unlocked',
                 'imported_from_excel' => true,

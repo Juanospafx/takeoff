@@ -237,12 +237,12 @@
                 const role = user.role ? ` (${escapeHtml(user.role)})` : '';
                 return `<option value="${escapeHtml(user.name)}" ${selected} ${user.disabled ? 'disabled' : ''}>${escapeHtml(user.name)}${role}</option>`;
             }).join('');
-            if (current && current !== 'Unassigned' && !estimators.some(user => user.name.toLowerCase() === current.toLowerCase())) {
+            if (select.dataset.hubDirectory !== 'true' && current && current !== 'Unassigned'
+                && !estimators.some(user => user.name.toLowerCase() === current.toLowerCase())) {
                 const option = documentRef.createElement('option');
                 option.value = current;
                 option.textContent = `${current} (Custom)`;
                 option.selected = true;
-                option.disabled = select.dataset.hubDirectory === 'true';
                 select.appendChild(option);
             }
         }
