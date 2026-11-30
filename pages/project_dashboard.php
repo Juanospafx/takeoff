@@ -760,6 +760,17 @@ ksort($availableEstimators, SORT_NATURAL);
 ksort($availableAssignees, SORT_NATURAL);
 $availableEstimators = array_values($availableEstimators);
 $availableAssignees = array_values($availableAssignees);
+require_once __DIR__ . '/../core/auth/hub_user_directory.php';
+try {
+    $hubConfig = \Takeoff\Config\SsoConfig::load();
+    $useHubDirectory = $hubConfig->isEnabled();
+    $hubUsers = $useHubDirectory ? takeoff_fetch_hub_user_directory($hubConfig) : null;
+} catch (Throwable) {
+    $useHubDirectory = true;
+    $hubUsers = null;
+}
+$hubDirectoryUnavailable = $useHubDirectory && $hubUsers === null;
+if ($useHubDirectory) $availableEstimators = $hubUsers ?? [];
 $estimatorName = trim((string) ($projectMeta['estimator'] ?? $legacyEstimatorName));
 if (!$isEstimatorName($estimatorName)) $estimatorName = '';
 
@@ -1306,17 +1317,20 @@ $state = [
                                     <span>Estimator</span>
                                     <div class="pd-input-with-actions">
                                         <select id="poEstimator" class="pd-composer-input"
+                                            <?= $useHubDirectory ? 'data-hub-directory="true"' : '' ?>
+                                            <?= $hubDirectoryUnavailable ? 'data-hub-directory-unavailable="true"' : '' ?>
                                             data-initial-value="<?= htmlspecialchars($estimatorName) ?>">
-                                            <option value="">-- Select an Estimator --</option>
+                                            <option value=""><?= $hubDirectoryUnavailable ? 'Hub directory unavailable' : '-- Select an Estimator --' ?></option>
                                             <?php foreach ($availableEstimators as $est): ?>
                                                 <option value="<?= htmlspecialchars($est['name']) ?>"
+                                                    <?= !empty($est['disabled']) ? 'disabled' : '' ?>
                                                     <?= strtolower(trim($estimatorName)) === strtolower(trim($est['name'])) ? 'selected' : '' ?>>
                                                     <?= htmlspecialchars($est['name']) ?>
-                                                    (<?= htmlspecialchars($est['role'] ?? 'Estimator') ?>)
+                                                    <?= !empty($est['role']) ? '(' . htmlspecialchars($est['role']) . ')' : '' ?>
                                                 </option>
                                             <?php endforeach; ?>
                                             <?php if (!empty($estimatorName) && $estimatorName !== 'Unassigned' && !in_array(strtolower(trim($estimatorName)), array_map(fn($u) => strtolower(trim($u['name'])), $availableEstimators))): ?>
-                                                <option value="<?= htmlspecialchars($estimatorName) ?>" selected>
+                                                <option value="<?= htmlspecialchars($estimatorName) ?>" selected <?= $useHubDirectory ? 'disabled' : '' ?>>
                                                     <?= htmlspecialchars($estimatorName) ?> (Custom)
                                                 </option>
                                             <?php endif; ?>

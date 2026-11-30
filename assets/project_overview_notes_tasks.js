@@ -230,15 +230,19 @@
             const select = $('poEstimator');
             if (!select) return;
             const current = (selectedEstimator ?? select.value).trim();
-            select.innerHTML = '<option value="">-- Select an Estimator --</option>' + estimators.map(user => {
+            const placeholder = select.dataset.hubDirectoryUnavailable === 'true'
+                ? 'Hub directory unavailable' : '-- Select an Estimator --';
+            select.innerHTML = `<option value="">${placeholder}</option>` + estimators.map(user => {
                 const selected = current && (current === user.name || current.toLowerCase() === user.name.toLowerCase()) ? 'selected' : '';
-                return `<option value="${escapeHtml(user.name)}" ${selected}>${escapeHtml(user.name)} (${escapeHtml(user.role || 'Estimator')})</option>`;
+                const role = user.role ? ` (${escapeHtml(user.role)})` : '';
+                return `<option value="${escapeHtml(user.name)}" ${selected} ${user.disabled ? 'disabled' : ''}>${escapeHtml(user.name)}${role}</option>`;
             }).join('');
             if (current && current !== 'Unassigned' && !estimators.some(user => user.name.toLowerCase() === current.toLowerCase())) {
                 const option = documentRef.createElement('option');
                 option.value = current;
                 option.textContent = `${current} (Custom)`;
                 option.selected = true;
+                option.disabled = select.dataset.hubDirectory === 'true';
                 select.appendChild(option);
             }
         }
