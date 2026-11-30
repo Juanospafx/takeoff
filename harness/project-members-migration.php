@@ -35,6 +35,7 @@ $result = [
     'project_members_table' => false,
     'project_members_role_column' => false,
     'project_presence_table' => false,
+    'user_display_name_column' => false,
     'backfilled_rows' => 0,
     'cleanup' => false,
 ];
@@ -89,6 +90,24 @@ try {
     if (!$presenceTableExists) {
         throw new RuntimeException('Project presence schema is incomplete.');
     }
+
+    $userDisplayNameExists = $pdo->query("SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE()
+        AND table_name='users' AND column_name='display_name'")->fetchColumn();
+    if (!$userDisplayNameExists) {
+        $pdo->exec('ALTER TABLE users ADD COLUMN display_name VARCHAR(191) NULL');
+    }
+    $pdo->exec("UPDATE users AS u
+        INNER JOIN (
+            SELECT user_id, display_name FROM (
+                SELECT user_id, display_name,
+                    ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY last_seen DESC, client_id DESC) AS position_in_history
+                FROM project_presence
+                WHERE TRIM(display_name) <> '' AND LOWER(display_name) NOT LIKE 'sso%'
+            ) AS names_by_recency WHERE position_in_history = 1
+        ) AS known_names ON known_names.user_id = u.id
+        SET u.display_name = known_names.display_name
+        WHERE u.display_name IS NULL OR TRIM(u.display_name) = ''");
+    $result['user_display_name_column'] = true;
 
     $backfilledRows = 0;
     $directoryExists = $pdo->query("SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='directory' LIMIT 1")->fetchColumn();

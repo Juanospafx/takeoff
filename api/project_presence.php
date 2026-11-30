@@ -21,6 +21,7 @@ $user = takeoff_guard_api_action(
 
 require_once __DIR__ . '/../core/db/connection.php';
 require_once __DIR__ . '/../core/auth/ProjectAccess.php';
+require_once __DIR__ . '/../core/auth/user_display_name.php';
 
 function presence_json(array $payload, int $status = 200): void
 {
@@ -68,6 +69,16 @@ try {
     if ($action === 'heartbeat') {
         $displayName = trim((string) ($_SESSION['display_name'] ?? $_SESSION['name'] ?? $user['username'] ?? 'User'));
         if ($displayName === '') $displayName = trim((string) ($user['username'] ?? '')) ?: 'User';
+        $sessionDisplayName = trim((string) ($_SESSION['display_name'] ?? $_SESSION['username'] ?? ''));
+        if ($sessionDisplayName !== '' && ($_SESSION['takeoff_stored_display_name'] ?? '') !== $sessionDisplayName) {
+            try {
+                if (takeoff_store_user_display_name($pdo, $userId, $sessionDisplayName)) {
+                    $_SESSION['takeoff_stored_display_name'] = $sessionDisplayName;
+                }
+            } catch (PDOException) {
+                // Presence also works before the optional profile migration is applied.
+            }
+        }
         $role = ucfirst((string) ($user['role'] ?? 'viewer'));
         $upsert = $pdo->prepare(
             'INSERT INTO project_presence (project_id,user_id,client_id,display_name,user_role,last_seen)

@@ -738,6 +738,24 @@ if (dash_table_exists($pdo, 'estimators')) {
         $availableAssignees[$key] = $person;
     }
 }
+if (dash_table_exists($pdo, 'users')) {
+    $displayNameColumn = dash_column_exists($pdo, 'users', 'display_name')
+        ? "COALESCE(NULLIF(TRIM(display_name), ''), username)" : 'username';
+    $activeUsers = dash_column_exists($pdo, 'users', 'active') ? ' WHERE active = 1' : '';
+    $accounts = $pdo->query("SELECT id, {$displayNameColumn} AS name, role FROM users{$activeUsers}")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($accounts as $account) {
+        $name = trim((string) $account['name']);
+        if ((int) $account['id'] === (int) ($authUser['user_id'] ?? 0) && !$isEstimatorName($name)) {
+            $name = trim($selfName);
+        }
+        if (!$isEstimatorName($name)) continue;
+        $key = $estimatorNameKey($name);
+        if (isset($directoryNames[$key])) continue;
+        $person = ['id' => (int) $account['id'], 'name' => $name, 'role' => ucfirst((string) $account['role'])];
+        $availableEstimators[$key] ??= $person;
+        $availableAssignees[$key] ??= $person;
+    }
+}
 ksort($availableEstimators, SORT_NATURAL);
 ksort($availableAssignees, SORT_NATURAL);
 $availableEstimators = array_values($availableEstimators);

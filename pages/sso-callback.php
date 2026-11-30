@@ -79,6 +79,7 @@ if (file_exists($vendorAutoload)) {
 }
 
 require_once dirname(__DIR__) . '/core/auth/OAuthIdentityProviderClient.php';
+require_once dirname(__DIR__) . '/core/auth/user_display_name.php';
 
 try {
     // Step 1: Validate state parameter and consume PKCE code verifier from session
@@ -103,6 +104,18 @@ try {
     $sessionRegenerator = $GLOBALS['__TAKEOFF_SESSION_REGENERATOR__'] ?? null;
     $ssoSession = $GLOBALS['__TAKEOFF_TEST_SSO_SESSION__'] ?? new \Takeoff\Core\Auth\SsoSession($sessionRegenerator);
     $ssoSession->establish($authorizedIdentity, $_SESSION);
+
+    // Preserve the authorized presentation name independently of the shadow login.
+    if ($pdo instanceof PDO) {
+        $displayName = trim((string) ($_SESSION['display_name'] ?? $_SESSION['username'] ?? ''));
+        try {
+            if (takeoff_store_user_display_name($pdo, (int) $authorizedIdentity['user_id'], $displayName)) {
+                $_SESSION['takeoff_stored_display_name'] = $displayName;
+            }
+        } catch (PDOException $error) {
+            error_log('SSO presentation name could not be saved.');
+        }
+    }
 
     // Step 5: Successful authorization - redirect to application entry point
     takeoff_redirect('/pages/takeoff.php');
