@@ -1405,9 +1405,16 @@ class ProjectTemplateService
             }
 
             $srcClientKey = (string) ($srcEst['client_estimate_id'] ?? '');
-            $tkStmt = $pdo->prepare("SELECT * FROM takeoff_layers WHERE project_id = ? AND deleted_at IS NULL" . ($srcClientKey !== '' ? " AND (estimate_key = ? OR estimate_key IS NULL OR estimate_key = '')" : "") . " ORDER BY sort_order ASC, id ASC");
-            $tkStmt->execute($srcClientKey !== '' ? [$sourceProjectId, $srcClientKey] : [$sourceProjectId]);
-            $srcLayers = $tkStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            $layerCols = self::tableColumns($pdo, 'takeoff_layers');
+            $srcLayers = [];
+            if ($layerCols) {
+                $filterByEstimate = $srcClientKey !== '' && isset($layerCols['estimate_key']);
+                $tkStmt = $pdo->prepare("SELECT * FROM takeoff_layers WHERE project_id = ? AND deleted_at IS NULL"
+                    . ($filterByEstimate ? " AND (estimate_key = ? OR estimate_key IS NULL OR estimate_key = '')" : "")
+                    . " ORDER BY sort_order ASC, id ASC");
+                $tkStmt->execute($filterByEstimate ? [$sourceProjectId, $srcClientKey] : [$sourceProjectId]);
+                $srcLayers = $tkStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            }
             $srcLayerByKey = [];
             foreach ($srcLayers as $sl) {
                 $ik = (string) ($sl['integration_key'] ?? '');
@@ -1525,7 +1532,7 @@ class ProjectTemplateService
                     $pdo->prepare("INSERT INTO takeoffs (project_id, name, status) VALUES (?, 'Project Takeoff', 'draft')")->execute([$targetProjectId]);
                     $targetTakeoffId = (int) $pdo->lastInsertId();
                 }
-                $insertLayerRow = function (array $sl, string $newKey, ?string $groupNameOverride, int $sortOrder) use ($pdo, $targetProjectId, $targetTakeoffId, $newClientEstimateId, $layerMetaLinks): void {
+                $insertLayerRow = function (array $sl, string $newKey, ?string $groupNameOverride, int $sortOrder) use ($pdo, $targetProjectId, $targetTakeoffId, $newClientEstimateId, $layerMetaLinks, $layerCols): void {
                     unset($sl['id'], $sl['created_at'], $sl['updated_at'], $sl['deleted_at']);
                     $sl['project_id'] = $targetProjectId;
                     $sl['takeoff_id'] = $targetTakeoffId;
@@ -1548,10 +1555,12 @@ class ProjectTemplateService
                     }
                     unset($meta['file_drawing_id']);
                     $sl['metadata_json'] = json_encode($meta, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+                    $sl = array_intersect_key($sl, $layerCols);
                     $lCols = array_keys($sl);
                     $pdo->prepare("INSERT INTO takeoff_layers (" . implode(', ', $lCols) . ") VALUES (" . implode(', ', array_fill(0, count($lCols), '?')) . ")")->execute(array_values($sl));
                 };
                 $emittedSourceIds = [];
+                $emittedLayerKeys = [];
                 $nextSortOrder = 0;
                 foreach ($orderedSrcLayerPlan as $planRow) {
                     $oldKey = $planRow['oldKey'];
@@ -1565,6 +1574,7 @@ class ProjectTemplateService
                         $emittedSourceIds[$srcIdMark] = true;
                     }
                     $insertLayerRow($sl, $planRow['newKey'], $planRow['groupName'], $nextSortOrder++);
+                    $emittedLayerKeys[$planRow['newKey']] = true;
                 }
                 foreach ($srcLayers as $sl) {
                     $srcIdMark = (int) ($sl['id'] ?? 0);
@@ -1574,7 +1584,10 @@ class ProjectTemplateService
                         $emittedSourceIds[$srcIdMark] = true;
                     $oldKey = (string) ($sl['integration_key'] ?? '');
                     $newKey = ($oldKey !== '' && isset($layerUidRemap[$oldKey])) ? $layerUidRemap[$oldKey] : self::uid('layer');
+                    if (isset($emittedLayerKeys[$newKey]))
+                        continue;
                     $insertLayerRow($sl, $newKey, null, $nextSortOrder++);
+                    $emittedLayerKeys[$newKey] = true;
                 }
             }
             self::ensureTakeoffLayersFromWorkspace($pdo, $targetProjectId, $newClientEstimateId);
