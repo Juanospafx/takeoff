@@ -5513,7 +5513,6 @@
                         confirmBtn.disabled = true;
                         confirmBtn.textContent = 'Applying...';
                         try {
-                            await saveProject({ silent: true, throwOnError: true });
                             const res = await request('apply_template', { id: projectId, template_id: tplId });
                             const clientEstId = res?.estimate?.client_estimate_id || '';
                             try {

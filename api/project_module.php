@@ -516,8 +516,12 @@ function project_enrich_primary_estimates(PDO $pdo, array $projects): array
     if (!$projectIds) return $projects;
 
     $placeholders = implode(',', array_fill(0, count($projectIds), '?'));
+    $estimateColumns = ProjectTemplateService::tableColumns($pdo, 'estimates');
+    $workspaceColumns = ProjectTemplateService::tableColumns($pdo, 'estimate_workspace_states');
+    $estimateUpdatedAt = isset($estimateColumns['updated_at']) ? 'e.updated_at' : 'NULL AS updated_at';
+    $workspaceUpdatedAt = isset($workspaceColumns['updated_at']) ? 'ws.updated_at' : 'NULL';
     $stmt = $pdo->prepare(
-        "SELECT e.id, e.project_id, e.total_cost, e.updated_at, ws.client_estimate_id, ws.state_json, ws.updated_at AS ws_updated_at
+        "SELECT e.id, e.project_id, e.total_cost, $estimateUpdatedAt, ws.client_estimate_id, ws.state_json, $workspaceUpdatedAt AS ws_updated_at
          FROM estimates e
          LEFT JOIN estimate_workspace_states ws ON ws.estimate_id = e.id
          WHERE e.project_id IN ($placeholders) AND e.deleted_at IS NULL
@@ -779,13 +783,16 @@ try {
                 project_json(['status' => 'error', 'msg' => 'Project id and template id are required'], 422);
             }
             takeoff_guard_project_access($pdo, $user, $id, ProjectAccess::WRITE);
+            $pdo->beginTransaction();
             $applied = ProjectTemplateService::applyTemplateToProject($pdo, $id, $templateId);
+            $payload = project_payload($pdo, $user, $id);
+            $pdo->commit();
             project_json([
                 'status' => 'success',
                 'id' => $id,
                 'project_id' => $id,
                 'estimate' => $applied,
-                'data' => project_payload($pdo, $user, $id),
+                'data' => $payload,
             ]);
 
         case 'copy':
@@ -887,5 +894,10 @@ try {
 } catch (Throwable $e) {
     if (isset($pdo) && $pdo->inTransaction()) $pdo->rollBack();
     error_log('Project module error');
+    if ($action === 'apply_template') {
+        $reference = bin2hex(random_bytes(8));
+        error_log(sprintf('Apply template error %s %s:%d (%s %s)', $reference, basename($e->getFile()), $e->getLine(), get_class($e), $e->getCode()));
+        project_json(['status' => 'error', 'msg' => "Could not apply template. Reference: $reference"], 500);
+    }
     project_json(['status' => 'error', 'msg' => 'Server error occurred while processing the request'], 500);
 }
