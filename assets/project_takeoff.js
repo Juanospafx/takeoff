@@ -1608,7 +1608,7 @@
     }
 
     function normalizeTakeoffType(value) {
-        const raw = String(value || '').toLowerCase();
+        const raw = String(value || '').trim().toLowerCase().replace(/_/g, ' ');
         if (raw === 'linear') return 'Linear';
         if (raw === 'linear with drop') return 'Linear with drop';
         if (raw === 'linear avg. with drop' || raw === 'linear avg with drop') return 'Linear avg. with drop';
@@ -1616,6 +1616,15 @@
         if (raw === 'area' || raw === 'area / volume' || raw === 'volume') return 'Area / Volume';
         if (raw === 'vertical wall area') return 'Vertical wall area';
         return 'Count';
+    }
+
+    function persistedTakeoffType(layer, previousSnapshot = null) {
+        const type = normalizeTakeoffType(layer.takeoff_type || layer.type);
+        if (type !== 'Linear') return type;
+        const subtype = normalizeTakeoffType(layer.takeoff_subtype || layer.subtype
+            || takeoffLayerMetadata(layer).takeoff_subtype || layer.original_takeoff_type
+            || previousSnapshot?.takeoff_subtype || previousSnapshot?.type || type);
+        return isLinearType(subtype) || subtype === 'Count by distance' ? subtype : type;
     }
 
     function makeId(prefix) {
@@ -1652,6 +1661,14 @@
         const groups = [];
         const byName = new Map();
         const seenLayers = new Map();
+        const snapshotLayers = new Map();
+        // Drawing snapshots arrive oldest first. Use the latest saved subtype
+        // when a legacy relational row only recorded the geometry family.
+        for (const snapshot of window.ProjectState?.takeoffDrawingStates || []) {
+            for (const layer of snapshot.layers || []) {
+                snapshotLayers.set(`${snapshot.estimateId}:${layer.id}`, layer);
+            }
+        }
         (window.ProjectState?.takeoffLayers || []).forEach((layer, index) => {
             const metadata = takeoffLayerMetadata(layer);
             const groupName = layer.group_name || 'Default Group';
@@ -1678,7 +1695,8 @@
                 if (qtyVal > Number(existingLayer.quantity || 0)) existingLayer.quantity = qtyVal;
                 return;
             }
-            const type = normalizeTakeoffType(layer.takeoff_type || layer.type);
+            const snapshotLayer = snapshotLayers.get(dedupeKey);
+            const type = persistedTakeoffType(layer, snapshotLayer);
             const layerTag = metadata.tag || layer.tag || '';
             const layerCostCode = layer.cost_code || layer.costCode || '';
             const seededLayer = {
@@ -1717,8 +1735,8 @@
                 metadata_json: window.CatalogMetadata.clone(metadata),
                 difficulty: Number(layer.difficulty ?? metadata.difficulty ?? 1),
                 multiplier: Number(layer.multiplier ?? metadata.multiplier ?? 1),
-                dropLength: Number(layer.dropLength || layer.drop_length || 0),
-                spacing: Number(layer.spacing || 0),
+                dropLength: Number(layer.dropLength ?? layer.drop_length ?? metadata.drop_length ?? snapshotLayer?.drop_length ?? 0),
+                spacing: Number(layer.spacing ?? metadata.spacing ?? snapshotLayer?.spacing ?? 0),
                 height: Number(layer.height || 0),
                 depth: Number(layer.depth || 0)
             };
@@ -4669,8 +4687,11 @@
 
         if (!inCreateFlow && items.length && takeoffState.editingLayerId) {
             const editingLayer = findLayer(takeoffState.editingLayerId);
-            const inferred = items[0].type;
             const prevType = getLayerModalActiveFormType() || editingLayer?.type || 'Count';
+            if (items[0].type === 'Linear' && isLinearType(prevType)) {
+                items[0].type = prevType;
+            }
+            const inferred = items[0].type;
             if (editingLayer && inferred && needsTakeoffTypeChangeWarning(prevType, inferred)) {
                 const confirmed = await confirmTakeoffTypeChange({ layer: editingLayer, prevType, nextType: inferred });
                 if (!confirmed) return false;
@@ -7876,7 +7897,7 @@
                 const rawObjects = remote.shapes || remote.takeoffObjects || [];
                 const seenObjIds = new Set();
                 const avgMeta = avgLayerMeta.get(id) || avgLayerMeta.get(canonId);
-                const isAvgDrop = Boolean(avgMeta) || normalizeTakeoffType(remote.takeoff_type || remote.type) === 'Linear avg. with drop';
+                const isAvgDrop = Boolean(avgMeta) || persistedTakeoffType(remote) === 'Linear avg. with drop';
                 let objectTotal = 0;
                 let hasObjects = false;
                 rawObjects.forEach((obj, idx) => {

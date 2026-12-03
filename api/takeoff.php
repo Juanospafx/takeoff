@@ -892,8 +892,9 @@ function assert_takeoff_object_versions(array $current, array $dirtyIds, array $
 function normalize_takeoff_layer_subtype(array $layer, array $metadata = []): string
 {
     $raw = strtolower(trim((string) (
-        $metadata['takeoff_subtype']
-        ?? $layer['takeoff_subtype']
+        $layer['takeoff_subtype']
+        ?? $metadata['takeoff_subtype']
+        ?? $layer['original_takeoff_type']
         ?? $layer['takeoff_type']
         ?? $layer['type']
         ?? ''
@@ -1397,6 +1398,14 @@ try {
                         continue;
                     $layerClientId = (string) ($layer['client_uid'] ?? $layer['id'] ?? '');
                     $layerMetadata = is_array($layer['metadata_json'] ?? null) ? $layer['metadata_json'] : [];
+                    $takeoffType = $layer['takeoff_type'] ?? $layer['type'] ?? 'count';
+                    $subtype = normalize_takeoff_layer_subtype($layer, $layerMetadata);
+                    if (in_array($subtype, ['linear', 'linear_with_drop', 'linear_avg_with_drop', 'count_by_distance'], true)) {
+                        $takeoffType = str_replace('_', ' ', $subtype);
+                        $layerMetadata['takeoff_subtype'] = $subtype;
+                        $layerMetadata['drop_length'] = n($layer['drop_length'] ?? $layer['dropLength'] ?? $layerMetadata['drop_length'] ?? 0);
+                        $layerMetadata['spacing'] = n($layer['spacing'] ?? $layerMetadata['spacing'] ?? 0);
+                    }
                     if ($mirrorDrawingId === null) {
                         $layerMetadata['file_drawing_id'] = $drawingId;
                     }
@@ -1420,7 +1429,7 @@ try {
                         i($layer['page_number'] ?? 1, 1),
                         trim((string) ($layer['name'] ?? 'Takeoff Layer')) ?: 'Takeoff Layer',
                         $layer['type'] ?? 'mixed',
-                        $layer['takeoff_type'] ?? $layer['type'] ?? 'count',
+                        $takeoffType,
                         $layer['unit_of_measure'] ?? (($layer['takeoff_type'] ?? $layer['type'] ?? '') === 'linear' ? 'ft' : 'ea'),
                         $layer['group_name'] ?? $layer['tag'] ?? null,
                         !empty($layer['catalog_item_id']) ? (int) $layer['catalog_item_id'] : null,
