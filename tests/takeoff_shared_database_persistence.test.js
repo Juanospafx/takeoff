@@ -24,7 +24,7 @@ test('Takeoff geometry uses the database without a browser-state override', () =
 test('one authoritative estimate and drawing snapshot survives relational mirror failures', () => {
     assert.match(api, /CREATE TABLE IF NOT EXISTS takeoff_estimate_states/);
     assert.match(api, /INSERT INTO takeoff_estimate_states[\s\S]*ON DUPLICATE KEY UPDATE/);
-    assert.match(api, /SELECT state_json FROM takeoff_estimate_states/);
+    assert.match(api, /SELECT state_json, revision FROM takeoff_estimate_states/);
     assert.match(api, /Takeoff relational mirror failed/);
     assert.match(editor, /window\.projectTakeoffSave = function[\s\S]*saveTakeoff\(true, true\)/);
     assert.match(overview, /await saveTakeoff\.call\(takeoffFrame\.contentWindow\)/);

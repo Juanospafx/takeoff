@@ -49,6 +49,8 @@
     const deletedTakeoffLayers = new Set();
     const pendingLayerNameUpdates = new Map();
     const takeoffObjectBaseVersions = new Map();
+    const takeoffLayerBaselines = new Map();
+    const takeoffRemoteHistoryAdditions = new Map();
     const dirtyTakeoffObjectGenerations = new Map();
     let takeoffDirtyGeneration = 0;
     let hasPendingManualCanvasCheckpoint = false;
@@ -58,6 +60,7 @@
     let linearShiftPressed = false;
     let takeoffKnownServerRevision = 0;
     let takeoffAppliedServerRevision = 0;
+    let takeoffInheritsLegacy = false;
     let takeoffRemoteSyncInFlight = false;
     let takeoffRemotePollTimer = null;
     let takeoffSaveQueue = Promise.resolve();
@@ -89,7 +92,7 @@
             const id = String(ref?.client_uid || '');
             if (!id) return;
             if (!takeoffObjectBaseVersions.has(id)) {
-                takeoffObjectBaseVersions.set(id, ref?._serverUpdatedAt ?? ref?.updated_at ?? ref?.updatedAt ?? null);
+                takeoffObjectBaseVersions.set(id, ref?._serverUpdatedAt ?? null);
             }
             const record = { id, type: target?.type || (state.markers.includes(ref) ? 'marker' : 'segment'),
                 layerId: String(ref?.layer_client_uid || ''), page: Number(ref?.page_number || pageNum || 1) };
@@ -304,26 +307,64 @@
 
     const MAX_TAKEOFF_HISTORY = 10;
 
-    function snapshot() {
-        state.undo.push(JSON.stringify({
+    function takeoffHistorySnapshot() {
+        return JSON.stringify({
+            revision: takeoffAppliedServerRevision,
             layers: state.layers,
             markers: state.markers.map(stripNodes),
             segments: state.segments.map(stripNodes),
-        }));
+        });
+    }
+
+    function snapshot() {
+        state.undo.push(takeoffHistorySnapshot());
         if (state.undo.length > MAX_TAKEOFF_HISTORY) state.undo.shift();
         state.redo = [];
     }
 
     function restore(raw) {
+        const previousLayers = state.layers;
+        const previousObjects = new Map([
+            ...state.markers.map(ref => [String(ref.client_uid), { type: 'marker', ref }]),
+            ...state.segments.map(ref => [String(ref.client_uid), { type: 'segment', ref }])
+        ]);
         clearNodes();
         const data = JSON.parse(raw);
+        for (const kind of ['layers', 'markers', 'segments']) {
+            const restored = new Map((data[kind] || []).map(row => [String(row.client_uid), row]));
+            state[kind].forEach(row => {
+                const id = String(row.client_uid);
+                if ((takeoffRemoteHistoryAdditions.get(`${kind}:${id}`) || 0) > (data.revision || 0)) {
+                    restored.set(id, kind === 'layers' ? row : stripNodes(row));
+                }
+            });
+            data[kind] = [...restored.values()];
+        }
         state.layers = data.layers || [];
         state.markers = data.markers || [];
         state.segments = data.segments || [];
+        const restoredObjects = [...state.markers, ...state.segments];
+        previousLayers.forEach(layer => {
+            if (!state.layers.some(restored => restored.client_uid === layer.client_uid)) trackDeletedLayer(layer);
+        });
+        state.layers.forEach(untrackDeletedLayer);
+        restoredObjects.forEach(ref => {
+            const id = String(ref.client_uid);
+            const previous = previousObjects.get(id)?.ref;
+            previousObjects.delete(id);
+            if (previous && JSON.stringify(stripNodes(previous)) === JSON.stringify(ref)) return;
+            deletedTakeoffObjects.delete(id);
+            trackTakeoffObjects([ref]);
+        });
+        trackTakeoffObjects([...previousObjects.values()], true);
         renderNodes();
         renderAll();
         state.dirty = true;
         hasPendingManualCanvasCheckpoint = true;
+        const restoredPage = Number(pageNum || 1);
+        dirtyTakeoffPages.add(restoredPage);
+        dirtyTakeoffPageGenerations.set(restoredPage, ++takeoffDirtyGeneration);
+        postTakeoffSaveStatus('pending');
         emitProjectState(true);
         scheduleTakeoffAutosave();
     }
@@ -2732,13 +2773,7 @@
     function executeDeleteLayer(layer) {
         if (!layer) return;
         snapshot();
-        state.markers.filter(marker => marker.layer_client_uid === layer.client_uid).forEach(destroyMarkerNodes);
-        state.segments.filter(segment => segment.layer_client_uid === layer.client_uid).forEach(destroySegmentNodes);
-        state.markers = state.markers.filter(marker => marker.layer_client_uid !== layer.client_uid);
-        state.segments = state.segments.filter(segment => segment.layer_client_uid !== layer.client_uid);
-        state.layers = state.layers.filter(row => row !== layer);
-        if (state.selectedLayerUid === layer.client_uid) state.selectedLayerUid = state.layers[0]?.client_uid || null;
-        state.selectedLayerUids.delete(layer.client_uid);
+        deleteLayerWithoutConfirm(layer);
         state.selectedElement = null;
         markDirty({ pageFallback: true });
         renderAll();
@@ -3087,13 +3122,7 @@
             if (action === 'show') layer.visible = 1;
             if (action === 'hide') layer.visible = 0;
             if (action === 'lock') layer.locked = 1;
-            if (action === 'delete') {
-                state.markers.filter(marker => marker.layer_client_uid === layer.client_uid).forEach(destroyMarkerNodes);
-                state.segments.filter(segment => segment.layer_client_uid === layer.client_uid).forEach(destroySegmentNodes);
-                state.markers = state.markers.filter(marker => marker.layer_client_uid !== layer.client_uid);
-                state.segments = state.segments.filter(segment => segment.layer_client_uid !== layer.client_uid);
-                state.layers = state.layers.filter(row => row !== layer);
-            }
+            if (action === 'delete') deleteLayerWithoutConfirm(layer);
         });
         state.selectedLayerUids.clear();
         setTakeoffPage(pageNum);
@@ -3476,24 +3505,24 @@
                 }
                 if (!state.undo.length) return;
                 event.preventDefault();
-                state.redo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+                state.redo.push(takeoffHistorySnapshot());
                 restore(state.undo.pop());
             }
             if ((event.ctrlKey || event.metaKey) && (key === 'y' || (key === 'z' && event.shiftKey))) {
                 if (!state.redo.length) return;
                 event.preventDefault();
-                state.undo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+                state.undo.push(takeoffHistorySnapshot());
                 restore(state.redo.pop());
             }
         });
         root._takeoffUndoHandler = () => {
             if (!state.undo.length) return;
-            state.redo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+            state.redo.push(takeoffHistorySnapshot());
             restore(state.undo.pop());
         };
         root._takeoffRedoHandler = () => {
             if (!state.redo.length) return;
-            state.undo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+            state.undo.push(takeoffHistorySnapshot());
             restore(state.redo.pop());
         };
     }
@@ -4319,6 +4348,13 @@
             dirtyIds: protectedLayerIds,
             deletedIds: deletedTakeoffLayers
         });
+        for (const [kind, result] of [['layers', layerResult], ['markers', markerResult], ['segments', segmentResult]]) {
+            result.addedIds.forEach(id => takeoffRemoteHistoryAdditions.set(`${kind}:${id}`, incomingRevision));
+        }
+        normalized.layers.forEach(layer => {
+            const id = String(layer.client_uid);
+            if (!protectedLayerIds.has(id)) takeoffLayerBaselines.set(id, takeoffLayerFingerprint(layer));
+        });
 
         const nextObjectRefs = new Set([...markerResult.rows, ...segmentResult.rows]);
         state.markers.forEach(marker => {
@@ -4362,6 +4398,18 @@
         return true;
     }
 
+    function takeoffLayerFingerprint(layer) {
+        const { quantity, baseQuantity, base_quantity, seed_quantity, ...properties } =
+            persistLayerCostSnapshot({ ...layer });
+        return JSON.stringify({
+            ...properties,
+            baseQuantity: num(baseQuantity ?? base_quantity ?? seed_quantity ?? properties.metadata_json?.base_quantity)
+        }, (_key, value) => {
+            if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+            return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+        });
+    }
+
     function buildSaveTakeoffPayload() {
         state.layers.forEach(persistLayerCostSnapshot);
         const sentPages = dirtyTakeoffPages.size ? [...dirtyTakeoffPages] : [Number(pageNum || 1)];
@@ -4373,8 +4421,10 @@
         const objectBaseVersions = Object.fromEntries(sentObjectIds.map(id => [id, takeoffObjectBaseVersions.get(id) ?? null]));
         const fallbackPages = dirtyTakeoffPages.size ? [...dirtyTakeoffPages] : (sentObjectIds.length ? [] : sentPages);
         const sentDeletedLayerIds = [...deletedTakeoffLayers];
-        const sentLayerIds = state.layers.map(layer => String(layer?.client_uid || layer?.integration_key
-            || layer?.metadata_json?.project_layer_id || layer?.id || '')).filter(Boolean);
+        const sentLayerFingerprints = new Map(state.layers.map(layer => [
+            String(layer.client_uid || layer.id || ''), takeoffLayerFingerprint(layer)
+        ]).filter(([id, fingerprint]) => id && takeoffLayerBaselines.get(id) !== fingerprint));
+        const sentLayerIds = [...sentLayerFingerprints.keys()];
         const sentLayerNameUpdates = [...pendingLayerNameUpdates.values()].map(update => ({ ...update }));
         return {
             sentPages,
@@ -4385,13 +4435,16 @@
             sentObjectGenerations,
             sentDeletedLayerIds,
             sentLayerIds,
+            sentLayerFingerprints,
             sentLayerNameUpdates,
             body: {
                 drawing_id: fileId,
                 project_id: typeof projectId !== 'undefined' ? projectId : 0,
                 estimate_key: currentEstimateKey(),
-                replace_layers: 1,
+                inherit_legacy: takeoffInheritsLegacy ? 1 : 0,
                 layers: state.layers,
+                dirty_layer_ids: sentLayerIds,
+                existing_layer_ids: sentLayerIds.filter(id => takeoffLayerBaselines.has(id)),
                 markers: state.markers.map(marker => ({
                     ...stripNodes(marker),
                     metadata_json: { ...(marker.metadata_json || {}), element_locked: isObjectIndividuallyLocked(marker) ? 1 : 0,
@@ -4416,7 +4469,7 @@
     }
 
     function validateTakeoffSaveAcknowledgement(data, sentDirtyObjectIds, sentDeletedObjectIds,
-        sentLayerIds, sentDeletedLayerIds) {
+        sentLayerIds, sentDeletedLayerIds, sentLayerFingerprints, sentLayerBaselines) {
         if (!data || !Array.isArray(data.layers) || !Array.isArray(data.markers)
             || !Array.isArray(data.segments) || !Number.isInteger(Number(data.revision))
             || Number(data.revision) < 1) {
@@ -4428,10 +4481,14 @@
         const restoredDeletedObjectIds = (sentDeletedObjectIds || []).filter(id => storedObjectIds.has(String(id)));
 
         const storedLayerKeys = new Set();
+        const storedLayers = new Map();
         data.layers.forEach(layer => [layer?.client_uid, layer?.integration_key,
             layer?.metadata_json?.project_layer_id, layer?.id]
             .filter(value => value !== undefined && value !== null && String(value) !== '')
-            .forEach(value => storedLayerKeys.add(String(value))));
+            .forEach(value => {
+                storedLayerKeys.add(String(value));
+                storedLayers.set(String(value), layer);
+            }));
         const missingLayerIds = (sentLayerIds || []).filter(id => !storedLayerKeys.has(String(id)));
         const restoredDeletedLayerIds = (sentDeletedLayerIds || []).filter(id => storedLayerKeys.has(String(id)));
 
@@ -4439,12 +4496,30 @@
             || restoredDeletedLayerIds.length) {
             throw new Error('The server acknowledgement does not contain the complete Takeoff state. Changes remain unsaved.');
         }
+        for (const [id, fingerprint] of sentLayerFingerprints) {
+            const sent = JSON.parse(fingerprint);
+            const base = JSON.parse(sentLayerBaselines.get(id) || '{}');
+            const stored = JSON.parse(takeoffLayerFingerprint(storedLayers.get(id)));
+            if (!takeoffLayerChangesAcknowledged(sent, base, stored)) {
+                throw new Error('The server acknowledgement does not contain the submitted Takeoff layer changes.');
+            }
+        }
         return {
             revision: Number(data.revision),
             layerCount: data.layers.length,
             markerCount: data.markers.length,
             segmentCount: data.segments.length,
         };
+    }
+
+    function takeoffLayerChangesAcknowledged(sent, base, stored) {
+        return Object.entries(sent).every(([key, value]) => {
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+                return takeoffLayerChangesAcknowledged(value, base?.[key], stored?.[key]);
+            }
+            const serialized = JSON.stringify(value);
+            return serialized === JSON.stringify(base?.[key]) || serialized === JSON.stringify(stored?.[key]);
+        });
     }
 
     function hasPendingTakeoffMutations() {
@@ -4484,8 +4559,10 @@
                 ...dirtySegments.map(s => String(s.layer_client_uid || '')),
                 ...dirtyMarkers.map(m => String(m.layer_client_uid || ''))
             ]);
+            const changedLayers = new Set(body.dirty_layer_ids);
             const compactLayers = (body.layers || [])
-                .filter(l => !dirtyObjectSet.size || referencedLayers.has(String(l.client_uid || l.id || '')))
+                .filter(l => !dirtyObjectSet.size || referencedLayers.has(String(l.client_uid || l.id || ''))
+                    || changedLayers.has(String(l.client_uid || l.id || '')))
                 .map(compactLayerForKeepalive);
             const compactSummary = (body.summary || []).filter(row =>
                 !referencedLayers.size || referencedLayers.has(String(row.layerUid || ''))
@@ -4494,8 +4571,11 @@
                 drawing_id: body.drawing_id,
                 project_id: body.project_id,
                 estimate_key: body.estimate_key,
+                inherit_legacy: body.inherit_legacy,
                 partial_keepalive: 1,
                 layers: compactLayers,
+                dirty_layer_ids: body.dirty_layer_ids,
+                existing_layer_ids: body.existing_layer_ids,
                 markers: dirtyMarkers,
                 segments: dirtySegments,
                 summary: compactSummary,
@@ -4520,12 +4600,14 @@
 
     function performSaveTakeoff(silent = false, rejectOnError = false) {
         const { sentPages, sentGenerations, sentObjectIds, sentDirtyObjectIds, sentDeletedObjectIds,
-            sentObjectGenerations, sentDeletedLayerIds, sentLayerIds, sentLayerNameUpdates, body } = buildSaveTakeoffPayload();
+            sentObjectGenerations, sentDeletedLayerIds, sentLayerIds, sentLayerFingerprints,
+            sentLayerNameUpdates, body } = buildSaveTakeoffPayload();
+        const sentLayerBaselines = new Map(sentLayerIds.map(id => [id, takeoffLayerBaselines.get(id)]));
         postTakeoffSaveStatus('saving');
         return request('save_state', body).then(res => {
             if (res.status !== 'success') throw new Error(res.msg || 'Save failed');
             const acknowledgement = validateTakeoffSaveAcknowledgement(res.data, sentDirtyObjectIds,
-                sentDeletedObjectIds, sentLayerIds, sentDeletedLayerIds);
+                sentDeletedObjectIds, sentLayerIds, sentDeletedLayerIds, sentLayerFingerprints, sentLayerBaselines);
             const acknowledgedObjects = new Map([...res.data.markers, ...res.data.segments]
                 .map(row => [String(row?.client_uid || ''), row]).filter(([id]) => id));
             takeoffKnownServerRevision = Math.max(takeoffKnownServerRevision, Number(res.data?.revision || 0));
@@ -4543,6 +4625,7 @@
                     // just acknowledged so the drain save does not conflict with
                     // this client's own preceding write.
                     if (acknowledgedVersion) takeoffObjectBaseVersions.set(id, acknowledgedVersion);
+                    else if (sentDeletedObjectIds.includes(id) && !acknowledged) takeoffObjectBaseVersions.set(id, null);
                     return;
                 }
                 dirtyTakeoffObjects.delete(id);
@@ -4552,9 +4635,13 @@
                 if (current) {
                     current._serverUpdatedAt = acknowledgedVersion || current.updated_at || current.updatedAt || timestamp();
                     takeoffObjectBaseVersions.set(id, current._serverUpdatedAt);
-                } else takeoffObjectBaseVersions.delete(id);
+                } else takeoffObjectBaseVersions.set(id, null);
             });
-            (sentDeletedLayerIds || []).forEach(id => deletedTakeoffLayers.delete(id));
+            sentLayerFingerprints.forEach((fingerprint, id) => takeoffLayerBaselines.set(id, fingerprint));
+            (sentDeletedLayerIds || []).forEach(id => {
+                deletedTakeoffLayers.delete(id);
+                takeoffLayerBaselines.delete(id);
+            });
             sentLayerNameUpdates.forEach(sent => {
                 const pending = pendingLayerNameUpdates.get(sent.integration_key);
                 if (pending?.generation === sent.generation) pendingLayerNameUpdates.delete(sent.integration_key);
@@ -4589,10 +4676,11 @@
     }
 
     function loadTakeoff(options = {}) {
+        takeoffInheritsLegacy = new URLSearchParams(window.location.search).get('inherit_legacy') === '1';
         return Promise.all([
             request('bootstrap', {}, 'GET'),
             request('state', { drawing_id: fileId, estimate_key: currentEstimateKey(),
-                inherit_legacy: new URLSearchParams(window.location.search).get('inherit_legacy') === '1' ? 1 : 0 }, 'GET'),
+                inherit_legacy: takeoffInheritsLegacy ? 1 : 0 }, 'GET'),
         ]).then(([boot, loaded]) => {
             if (boot.status === 'success') {
                 state.catalog = boot.catalog || state.catalog;
@@ -4636,6 +4724,11 @@
                     }
                 });
                 state.layers = dedupedLayers;
+                takeoffLayerBaselines.clear();
+                takeoffRemoteHistoryAdditions.clear();
+                state.layers.forEach(layer => {
+                    takeoffLayerBaselines.set(String(layer.client_uid), takeoffLayerFingerprint(layer));
+                });
                 const seenMarkerIds = new Set();
                 state.markers = (data.markers || []).map(m => {
                     const rawLayerKey = String(m.layer_client_uid || dbLayerIdMap.get(String(m.layer_id)) || m.layer_id || '');
@@ -5347,7 +5440,7 @@
     window.projectTakeoffUndo = function () {
         if (state.draftLine) return undoLinearPoint();
         if (!state.undo.length) return false;
-        state.redo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+        state.redo.push(takeoffHistorySnapshot());
         if (state.redo.length > MAX_TAKEOFF_HISTORY) state.redo.shift();
         restore(state.undo.pop());
         return true;
@@ -5355,7 +5448,7 @@
 
     window.projectTakeoffRedo = function () {
         if (!state.redo.length) return false;
-        state.undo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+        state.undo.push(takeoffHistorySnapshot());
         if (state.undo.length > MAX_TAKEOFF_HISTORY) state.undo.shift();
         restore(state.redo.pop());
         return true;

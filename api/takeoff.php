@@ -116,7 +116,7 @@ function takeoff_table_exists(PDO $pdo, string $table): bool
 function assert_takeoff_runtime_schema(PDO $pdo): void
 {
     $required = [
-        'takeoff_layers' => ['integration_key', 'drawing_id', 'estimate_key', 'metadata_json'],
+        'takeoff_layers' => ['integration_key', 'drawing_id', 'estimate_key', 'metadata_json', 'estimate_item_id'],
         'takeoff_count_markers' => ['client_uid', 'layer_id', 'multiplier', 'quantity', 'metadata_json'],
         'takeoff_linear_segments' => ['client_uid', 'layer_id', 'points_json', 'measured_length', 'multiplier', 'total_length', 'metadata_json'],
         'takeoff_measurement_summaries' => ['drawing_id', 'summary_json'],
@@ -502,10 +502,10 @@ function merge_takeoff_layers(array $currentLayers, array $incomingLayers, bool 
     return array_values($byId);
 }
 
-function merge_takeoff_pages(array $current, array $incoming, array $dirtyPages): array
+function merge_takeoff_pages(array $current, array $incoming, array $dirtyPages, bool $replace = false): array
 {
     $pages = array_fill_keys(array_map('intval', $dirtyPages), true);
-    $mergeRows = function ($key) use ($current, $incoming, $pages) {
+    $mergeRows = function ($key) use ($current, $incoming, $pages, $replace) {
         $kept = array_values(array_filter(is_array($current[$key] ?? null) ? $current[$key] : [], function ($row) use ($pages) {
             return is_array($row) && empty($pages[(int) ($row['page_number'] ?? 1)]);
         }));
@@ -520,6 +520,7 @@ function merge_takeoff_pages(array $current, array $incoming, array $dirtyPages)
         $changed = array_values(array_filter(is_array($incoming[$key] ?? null) ? $incoming[$key] : [], function ($row) use ($pages) {
             return is_array($row) && !empty($pages[(int) ($row['page_number'] ?? 1)]);
         }));
+        if ($replace) return array_merge($kept, $changed);
         foreach ($changed as $row) {
             $id = (string) ($row['client_uid'] ?? $row['id'] ?? '');
             if ($id === '')
@@ -575,7 +576,7 @@ function takeoff_object_map(array $snapshot): array
     return $map;
 }
 
-function merge_takeoff_objects(array $current, array $incoming, array $dirtyIds, array $deletedIds): array
+function merge_takeoff_objects(array $current, array $incoming, array $dirtyIds, array $deletedIds, array $layerIds = []): array
 {
     $dirty = array_fill_keys(array_map('strval', $dirtyIds), true);
     $deleted = array_fill_keys(array_map('strval', $deletedIds), true);
@@ -592,12 +593,12 @@ function merge_takeoff_objects(array $current, array $incoming, array $dirtyIds,
             $rows[] = $row;
         }
         foreach ($dirty as $id => $_) {
-            if (isset($incomingMap[$id]) && $incomingMap[$id]['kind'] === $kind)
+            if (!isset($deleted[$id]) && isset($incomingMap[$id]) && $incomingMap[$id]['kind'] === $kind)
                 $rows[] = $incomingMap[$id]['row'];
         }
         $current[$kind] = $rows;
     }
-    $dirtyLayerIds = [];
+    $dirtyLayerIds = array_fill_keys($layerIds, true);
     foreach (array_merge($dirtyIds, $deletedIds) as $id) {
         $source = $incomingMap[(string) $id]['row'] ?? ($originalMap[(string) $id]['row'] ?? null);
         if (is_array($source) && !empty($source['layer_client_uid']))
@@ -875,18 +876,151 @@ function assert_takeoff_object_versions(array $current, array $dirtyIds, array $
     $conflicts = [];
     foreach (array_unique(array_merge($dirtyIds, $deletedIds)) as $rawId) {
         $id = (string) $rawId;
-        if (!isset($map[$id]))
-            continue;
-        $row = $map[$id]['row'];
+        $row = $map[$id]['row'] ?? null;
         $actual = (string) ($row['updated_at'] ?? $row['updatedAt'] ?? '');
         $expected = array_key_exists($id, $baseVersions) ? (string) ($baseVersions[$id] ?? '') : '';
-        if ($expected !== '' && $actual !== '' && $expected !== $actual) {
+        $missingEdit = $row === null && !in_array($id, $deletedIds, true);
+        if ($expected !== '' && ($missingEdit || ($actual !== '' && $expected !== $actual))) {
             $conflicts[] = ['id' => $id, 'expected' => $expected, 'current' => $actual];
         }
     }
     if ($conflicts) {
         throw new TakeoffObjectConflict($conflicts);
     }
+}
+
+function assert_takeoff_save_base(array $current, array $input, int $revision): void
+{
+    $expected = $input['expected_revision'] ?? null;
+    if ($expected !== null && $expected !== $revision) {
+        $ids = ($input['dirty_layer_ids'] ?? []) ?: ['drawing'];
+        throw new TakeoffObjectConflict(array_map(static fn($id) => [
+            'id' => $id, 'expected' => $expected, 'current' => $revision, 'reason' => 'revision_mismatch',
+        ], $ids));
+    }
+
+    $edited = array_intersect($input['existing_layer_ids'] ?? [], $input['dirty_layer_ids'] ?? []);
+    $stored = array_map('strval', array_column($current['layers'] ?? [], 'client_uid'));
+    $missing = array_values(array_diff($edited, $stored, $input['deleted_layer_ids']));
+    if ($missing) {
+        throw new TakeoffObjectConflict(array_map(static fn($id) => [
+            'id' => $id, 'reason' => 'missing_layer',
+        ], $missing));
+    }
+}
+
+function merge_takeoff_save_snapshot(array $current, array $incoming, array $input, int $currentRevision = 0): array
+{
+    assert_takeoff_save_base($current, $input, $currentRevision);
+    $dirtyIds = $input['dirty_object_ids'];
+    $deletedIds = $input['deleted_object_ids'];
+    assert_takeoff_object_versions($current, $dirtyIds, $deletedIds, $input['object_base_versions']);
+    $deletedLayers = $input['deleted_layer_ids'];
+    $layerIds = $input['dirty_layer_ids'] ?? null;
+    $objectChanges = $incoming;
+    $incoming = strip_deleted_layers_from_snapshot($incoming, $deletedLayers);
+    $replacePages = isset($input['expected_revision']) && !empty($input['replace_layers'])
+        && empty($input['partial_keepalive']) && !$dirtyIds && !$deletedIds && $input['dirty_page_numbers'];
+    if ($replacePages) {
+        $current = strip_deleted_layers_from_snapshot($current, $deletedLayers);
+        return merge_takeoff_pages($current, $incoming, $input['dirty_page_numbers'], true);
+    }
+    if (!isset($current['layers'], $current['markers'], $current['segments'])) {
+        if ($layerIds !== null) {
+            $incoming = canonicalize_takeoff_patch_layers($incoming['layers'], $objectChanges, $dirtyIds, $deletedIds);
+            $incoming = strip_deleted_layers_from_snapshot($incoming, $deletedLayers);
+        }
+        return merge_takeoff_objects($incoming, $incoming, [], $deletedIds);
+    }
+    $current = strip_deleted_layers_from_snapshot($current, $deletedLayers);
+
+    if ($layerIds !== null) {
+        $layerChanges = array_filter($incoming['layers'], static fn($row) =>
+            is_array($row) && in_array((string) ($row['client_uid'] ?? $row['id'] ?? ''), $layerIds, true));
+        $current['layers'] = merge_takeoff_layers($current['layers'], $layerChanges, true);
+        $incoming = canonicalize_takeoff_patch_layers($current['layers'], $objectChanges, $dirtyIds, $deletedIds);
+        return merge_takeoff_objects($current, $incoming, $dirtyIds, $deletedIds, $layerIds);
+    }
+
+    if ($dirtyIds || $deletedIds) {
+        $current['layers'] = merge_takeoff_layers($incoming['layers'], $current['layers'], true);
+        return merge_takeoff_objects($current, $incoming, $dirtyIds, $deletedIds);
+    }
+    if (!empty($input['partial_keepalive'])) {
+        $incoming = array_replace($current, [
+            'layers' => merge_takeoff_layers($current['layers'], $incoming['layers'], true),
+        ]);
+    }
+    if ($input['dirty_page_numbers']) {
+        $merged = merge_takeoff_pages($current, $incoming, $input['dirty_page_numbers']);
+        if (!empty($input['replace_layers']) && empty($input['partial_keepalive'])) {
+            $merged['layers'] = $incoming['layers'];
+        }
+        return $merged;
+    }
+    return $incoming;
+}
+
+function canonicalize_takeoff_patch_layers(array $layers, array $incoming, array $dirtyIds, array $deletedIds): array
+{
+    $keys = [];
+    foreach ($layers as $layer) {
+        $uid = (string) ($layer['client_uid'] ?? $layer['id'] ?? '');
+        foreach ([$uid, $layer['integration_key'] ?? '',
+            $layer['metadata_json']['project_layer_id'] ?? '', $layer['id'] ?? ''] as $key) {
+            if ((string) $key !== '' && $uid !== '') $keys[(string) $key] = $uid;
+        }
+    }
+    $pending = array_fill_keys(array_diff($dirtyIds, $deletedIds), '');
+    foreach (['markers', 'segments'] as $kind) {
+        foreach ($incoming[$kind] as &$row) {
+            $id = (string) ($row['client_uid'] ?? '');
+            if (!isset($pending[$id])) continue;
+            $key = (string) ($row['layer_client_uid'] ?? $row['layer_id'] ?? '');
+            if (isset($keys[$key])) {
+                $row['layer_client_uid'] = $keys[$key];
+                unset($pending[$id]);
+            } else {
+                $pending[$id] = $key;
+            }
+        }
+        unset($row);
+    }
+    if ($pending) {
+        throw new TakeoffObjectConflict(array_map(static fn($id, $layer) =>
+            ['id' => (string) $id, 'layer_id' => $layer, 'reason' => 'missing_object_or_layer'],
+            array_keys($pending), array_values($pending)));
+    }
+    return $incoming;
+}
+
+function takeoff_save_base_snapshot(PDO $pdo, int $drawingId, $stored, array $input): array
+{
+    $snapshot = (array) json_decode((string) $stored, true);
+    if (isset($snapshot['layers'], $snapshot['markers'], $snapshot['segments']) || empty($input['inherit_legacy'])) {
+        return $snapshot;
+    }
+    $snapshot = state_payload($pdo, $drawingId, '', true);
+    $layerKeys = [];
+    foreach ($snapshot['layers'] as &$layer) {
+        $uid = (string) ($layer['metadata_json']['project_layer_id'] ?? $layer['client_uid']
+            ?? $layer['integration_key'] ?? $layer['id'] ?? '');
+        foreach ([$layer['id'] ?? '', $layer['client_uid'] ?? '', $layer['integration_key'] ?? ''] as $key) {
+            if ((string) $key !== '') $layerKeys[(string) $key] = $uid;
+        }
+        $layer['client_uid'] = $uid;
+    }
+    unset($layer);
+    foreach (['markers', 'segments'] as $kind) {
+        foreach ($snapshot[$kind] as &$row) {
+            $key = (string) ($row['layer_client_uid'] ?? $row['layer_id'] ?? '');
+            $row['layer_client_uid'] = $layerKeys[$key] ?? $key;
+            $row['client_uid'] = (string) (($row['client_uid'] ?? '') ?: ($row['id'] ?? ''));
+        }
+        unset($row);
+    }
+    unset($snapshot['scales']);
+    return $snapshot;
 }
 
 function normalize_takeoff_layer_subtype(array $layer, array $metadata = []): string
@@ -1292,7 +1426,21 @@ try {
             })));
             $objectBaseVersions = is_array($input['object_base_versions'] ?? null) ? $input['object_base_versions'] : [];
             $layerNameUpdates = normalize_takeoff_layer_name_updates($input['layer_name_updates'] ?? []);
+            if (array_key_exists('dirty_layer_ids', $input) && !is_array($input['dirty_layer_ids'])) {
+                out_json(['status' => 'error', 'msg' => 'dirty_layer_ids must be an array'], 422);
+            }
+            if (array_key_exists('existing_layer_ids', $input) && !is_array($input['existing_layer_ids'])) {
+                out_json(['status' => 'error', 'msg' => 'existing_layer_ids must be an array'], 422);
+            }
+            $expectedRevision = null;
+            if (array_key_exists('expected_revision', $input)) {
+                $expectedRevision = filter_var($input['expected_revision'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+                if ($expectedRevision === false || is_bool($input['expected_revision'])) {
+                    out_json(['status' => 'error', 'msg' => 'expected_revision must be a nonnegative integer'], 422);
+                }
+            }
 
+            $saveWarning = null;
             try {
                 $takeoffId = ensure_drawing_takeoff($pdo, $projectId, $drawingId);
                 $mirrorDrawingId = takeoff_drawing_row_exists($pdo, $drawingId) ? $drawingId : null;
@@ -1304,50 +1452,32 @@ try {
                 $canonicalLayerNames = lock_takeoff_layer_name_registry($pdo, $projectId, $estimateKey, $layerNameUpdates);
                 $ensureState = $pdo->prepare("INSERT IGNORE INTO takeoff_estimate_states (estimate_key, drawing_id, project_id, state_json, revision) VALUES (?, ?, ?, '{}', 0)");
                 $ensureState->execute([$estimateKey, $drawingId, $projectId ?: null]);
-                $currentStmt = $pdo->prepare("SELECT state_json FROM takeoff_estimate_states WHERE estimate_key = ? AND drawing_id = ? LIMIT 1 FOR UPDATE");
+                $currentStmt = $pdo->prepare("SELECT state_json, revision FROM takeoff_estimate_states WHERE estimate_key = ? AND drawing_id = ? LIMIT 1 FOR UPDATE");
                 $currentStmt->execute([$estimateKey, $drawingId]);
-                $currentSnapshot = json_decode((string) ($currentStmt->fetchColumn() ?: '{}'), true);
+                $currentRow = $currentStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+                $currentRevision = (int) ($currentRow['revision'] ?? 0);
+                $currentSnapshot = takeoff_save_base_snapshot($pdo, $drawingId, $currentRow['state_json'] ?? '', $input);
                 $isPartialKeepalive = !empty($input['partial_keepalive']);
-                $replaceLayers = !$isPartialKeepalive && !empty($input['replace_layers']);
-                $snapshot = normalize_takeoff_snapshot_objects([
+                $saveOptions = [
+                    'partial_keepalive' => $isPartialKeepalive,
+                    'replace_layers' => !empty($input['replace_layers']),
+                    'dirty_page_numbers' => $dirtyPages,
+                    'dirty_object_ids' => $dirtyObjectIds,
+                    'deleted_object_ids' => $deletedObjectIds,
+                    'deleted_layer_ids' => $deletedLayerIds,
+                    'object_base_versions' => $objectBaseVersions,
+                    'dirty_layer_ids' => is_array($input['dirty_layer_ids'] ?? null)
+                        ? array_map('strval', $input['dirty_layer_ids']) : null,
+                    'existing_layer_ids' => array_map('strval', $input['existing_layer_ids'] ?? []),
+                    'expected_revision' => $expectedRevision ?? $input['expected_revision'] ?? null,
+                ];
+                $incomingSnapshot = [
                     'layers' => $layers,
                     'markers' => $markers,
                     'segments' => $segments,
                     'summary' => $summary
-                ]);
-                if (is_array($currentSnapshot) && isset($currentSnapshot['layers'], $currentSnapshot['markers'], $currentSnapshot['segments'])) {
-                    assert_takeoff_object_versions($currentSnapshot, $dirtyObjectIds, $deletedObjectIds, $objectBaseVersions);
-                    if ($deletedLayerIds) {
-                        $currentSnapshot = strip_deleted_layers_from_snapshot($currentSnapshot, $deletedLayerIds);
-                    }
-                    if ($isPartialKeepalive) {
-                        $mergedLayers = merge_takeoff_layers($currentSnapshot['layers'], $layers, true);
-                        $snapshot = $currentSnapshot;
-                        $snapshot['layers'] = $mergedLayers;
-                    }
-                    if ($dirtyPages) {
-                        $snapshot = merge_takeoff_pages($currentSnapshot, $snapshot, $dirtyPages);
-                        if ($replaceLayers) {
-                            $snapshot['layers'] = $layers;
-                        }
-                    }
-                    if (!$dirtyPages && ($dirtyObjectIds || $deletedObjectIds)) {
-                        // Object patches are incremental. Start from the row-locked
-                        // server snapshot so an older tab cannot replace unrelated
-                        // objects with its stale full-browser snapshot. Preserve
-                        // canonical existing layers while admitting a newly-created
-                        // layer referenced by the incoming object.
-                        $snapshot = $currentSnapshot;
-                        $snapshot['layers'] = merge_takeoff_layers(
-                            is_array($layers) ? $layers : [],
-                            is_array($currentSnapshot['layers'] ?? null) ? $currentSnapshot['layers'] : [],
-                            true
-                        );
-                    }
-                    if ($dirtyObjectIds || $deletedObjectIds) {
-                        $snapshot = merge_takeoff_objects($snapshot, ['layers' => $layers, 'markers' => $markers, 'segments' => $segments, 'summary' => $summary], $dirtyObjectIds, $deletedObjectIds);
-                    }
-                }
+                ];
+                $snapshot = merge_takeoff_save_snapshot((array) $currentSnapshot, $incomingSnapshot, $saveOptions, $currentRevision);
                 $snapshot = normalize_takeoff_snapshot_objects($snapshot);
                 $snapshot = recalculate_takeoff_snapshot_quantities($snapshot);
                 $layers = $snapshot['layers'];
@@ -1515,49 +1645,27 @@ try {
                 // Estimating is the sole writer of estimate_items. The browser sends
                 // an estimate-scoped layer snapshot to its workspace owner, avoiding
                 // the former bug where Takeoff silently updated the project's first estimate.
+                $savedData = state_payload($pdo, $drawingId, $estimateKey);
                 $pdo->commit();
-                apply_explicit_takeoff_layer_name_updates($pdo, $projectId, $estimateKey, $layerNameUpdates);
+            } catch (TakeoffObjectConflict $conflict) {
+                throw $conflict;
             } catch (Throwable $mirrorError) {
                 if ($pdo->inTransaction())
                     $pdo->rollBack();
+                if ($deletedLayerIds) {
+                    throw $mirrorError;
+                }
                 error_log('Takeoff relational mirror failed: ' . $mirrorError->getMessage());
                 // Preserve the authoritative JSON snapshot even when a legacy
                 // relational mirror is unavailable. Re-lock and re-merge so a
                 // concurrent save on another page cannot be overwritten here.
                 $pdo->beginTransaction();
                 $canonicalLayerNames = lock_takeoff_layer_name_registry($pdo, $projectId, $estimateKey, $layerNameUpdates);
-                $retryState = $pdo->prepare("SELECT state_json FROM takeoff_estimate_states WHERE estimate_key = ? AND drawing_id = ? LIMIT 1 FOR UPDATE");
+                $retryState = $pdo->prepare("SELECT state_json, revision FROM takeoff_estimate_states WHERE estimate_key = ? AND drawing_id = ? LIMIT 1 FOR UPDATE");
                 $retryState->execute([$estimateKey, $drawingId]);
-                $latestSnapshot = json_decode((string) ($retryState->fetchColumn() ?: '{}'), true);
-                $retrySnapshot = normalize_takeoff_snapshot_objects([
-                    'layers' => $layers,
-                    'markers' => $markers,
-                    'segments' => $segments,
-                    'summary' => $summary
-                ]);
-                if (is_array($latestSnapshot) && isset($latestSnapshot['layers'], $latestSnapshot['markers'], $latestSnapshot['segments'])) {
-                    assert_takeoff_object_versions($latestSnapshot, $dirtyObjectIds, $deletedObjectIds, $objectBaseVersions);
-                    if ($deletedLayerIds) {
-                        $latestSnapshot = strip_deleted_layers_from_snapshot($latestSnapshot, $deletedLayerIds);
-                    }
-                    if ($isPartialKeepalive) {
-                        $mergedLayers = merge_takeoff_layers($latestSnapshot['layers'], $layers, true);
-                        $retrySnapshot = $latestSnapshot;
-                        $retrySnapshot['layers'] = $mergedLayers;
-                    }
-                    if ($dirtyPages)
-                        $retrySnapshot = merge_takeoff_pages($latestSnapshot, $retrySnapshot, $dirtyPages);
-                    if (!$dirtyPages && ($dirtyObjectIds || $deletedObjectIds)) {
-                        $retrySnapshot = $latestSnapshot;
-                        $retrySnapshot['layers'] = merge_takeoff_layers(
-                            is_array($layers) ? $layers : [],
-                            is_array($latestSnapshot['layers'] ?? null) ? $latestSnapshot['layers'] : [],
-                            true
-                        );
-                    }
-                    if ($dirtyObjectIds || $deletedObjectIds)
-                        $retrySnapshot = merge_takeoff_objects($retrySnapshot, ['layers' => $layers, 'markers' => $markers, 'segments' => $segments, 'summary' => $summary], $dirtyObjectIds, $deletedObjectIds);
-                }
+                $latestRow = $retryState->fetch(PDO::FETCH_ASSOC) ?: [];
+                $latestSnapshot = takeoff_save_base_snapshot($pdo, $drawingId, $latestRow['state_json'] ?? '', $input);
+                $retrySnapshot = merge_takeoff_save_snapshot((array) $latestSnapshot, $incomingSnapshot, $saveOptions, (int) ($latestRow['revision'] ?? 0));
                 $retrySnapshot = normalize_takeoff_snapshot_objects($retrySnapshot);
                 $retrySnapshot = recalculate_takeoff_snapshot_quantities($retrySnapshot);
                 $retrySnapshot = apply_layer_name_updates_to_snapshot($retrySnapshot, $canonicalLayerNames ?? []);
@@ -1567,11 +1675,21 @@ try {
                      ON DUPLICATE KEY UPDATE project_id=VALUES(project_id), state_json=VALUES(state_json), revision=revision+1, updated_at=CURRENT_TIMESTAMP"
                 );
                 $retrySave->execute([$estimateKey, $drawingId, $projectId ?: null, json_value($retrySnapshot) ?? '{}']);
+                $savedData = state_payload($pdo, $drawingId, $estimateKey);
                 $pdo->commit();
-                apply_explicit_takeoff_layer_name_updates($pdo, $projectId, $estimateKey, $layerNameUpdates);
-                out_json(['status' => 'success', 'data' => state_payload($pdo, $drawingId, $estimateKey), 'warning' => 'Takeoff saved; relational mirror will retry on the next save.']);
+                $saveWarning = 'Takeoff saved; relational mirror will retry on the next save.';
             }
-            out_json(['status' => 'success', 'data' => state_payload($pdo, $drawingId, $estimateKey)]);
+            try {
+                apply_explicit_takeoff_layer_name_updates($pdo, $projectId, $estimateKey, $layerNameUpdates);
+            } catch (Throwable $projectionError) {
+                error_log('Takeoff layer name propagation failed: ' . $projectionError->getMessage());
+                $saveWarning ??= 'Takeoff saved; layer names could not be propagated to the relational mirror.';
+            }
+            $response = ['status' => 'success', 'data' => $savedData];
+            if ($saveWarning !== null) {
+                $response['warning'] = $saveWarning;
+            }
+            out_json($response);
 
         case 'save_catalog_item':
             $item = is_array($input['item'] ?? null) ? $input['item'] : $input;

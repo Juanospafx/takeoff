@@ -640,6 +640,7 @@ CREATE TABLE IF NOT EXISTS `takeoff_layers` (
     `symbol` VARCHAR(50) NOT NULL DEFAULT 'circle',
     `tag` VARCHAR(100) NULL,
     `symbol_size` VARCHAR(50) NULL,
+    `estimate_item_id` BIGINT UNSIGNED NULL,
     `quantity` DECIMAL(18,6) NOT NULL DEFAULT 0,
     `visible` TINYINT(1) NOT NULL DEFAULT 1,
     `locked` TINYINT(1) NOT NULL DEFAULT 0,

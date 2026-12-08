@@ -111,7 +111,7 @@ test('estimate-scoped serialization prevents a stale autosave from winning after
     const saveCase = apiSource.slice(apiSource.indexOf("case 'save_state':"), apiSource.indexOf("case 'save_catalog_item':"));
     const transaction = saveCase.indexOf('$pdo->beginTransaction()');
     const canonicalRead = saveCase.indexOf('lock_takeoff_layer_name_registry(');
-    const drawingLock = saveCase.indexOf('SELECT state_json FROM takeoff_estimate_states');
+    const drawingLock = saveCase.indexOf('SELECT state_json, revision FROM takeoff_estimate_states WHERE estimate_key = ? AND drawing_id = ? LIMIT 1 FOR UPDATE');
     const staleNormalization = saveCase.indexOf('apply_layer_name_updates_to_snapshot($snapshot, $canonicalLayerNames)');
     const explicitOverride = saveCase.indexOf('apply_layer_name_updates_to_snapshot($snapshot, $layerNameUpdates)');
     const persistence = saveCase.indexOf('INSERT INTO takeoff_estimate_states', explicitOverride);

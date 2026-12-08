@@ -142,6 +142,121 @@ test('autosave preserves a vertex drag and an open trace through finish or cance
     assert.equal(runtime.state.segments.filter(row => row.layer_client_uid === 'layer').length, 1);
 });
 
+test('legacy hydration, undo and compact keepalive send only intended layer and object changes', async t => {
+    const noop = () => {};
+    const writes = [];
+    const keepalive = [];
+    let acknowledgeDeletion;
+    let staleLayerAcknowledgement = false;
+    const sandbox = {
+        window: {
+            addEventListener: noop,
+            location: { search: '?inherit_legacy=1' },
+            CatalogMetadata: { clone: structuredClone },
+            TakeoffCollaborationReconciler: reconciler,
+            __projectTakeoffEstimateKey: 'estimate'
+        },
+        document: { readyState: 'loading', addEventListener: noop, querySelectorAll: () => [] },
+        fileId: 2, pageNum: 1, URLSearchParams, structuredClone,
+        fetch: (_url, options) => keepalive.push(JSON.parse(options.body)),
+        respond(action, body) {
+            if (action === 'bootstrap') return { status: 'success' };
+            if (action === 'state') return { status: 'success', data: {
+                revision: 1,
+                layers: [
+                    { id: 21, integration_key: 'legacy', name: 'Original', type: 'count', quantity: 1 },
+                    { id: 22, integration_key: 'remote', name: 'Remote', type: 'count',
+                        metadata_json: { padding: 'x'.repeat(50000) } }
+                ],
+                markers: [{ id: 31, layer_id: 21, page_number: 1, x: 25, y: 30, updated_at: 'v1' }]
+            } };
+            assert.equal(action, 'save_state');
+            writes.push(structuredClone(body));
+            if (body.deleted_object_ids.includes('31')) {
+                return new Promise(resolve => {
+                    acknowledgeDeletion = () => resolve({ status: 'success', data: {
+                        revision: 3, layers: body.layers, markers: [], segments: []
+                    } });
+                });
+            }
+            if (staleLayerAcknowledgement) {
+                return { status: 'success', data: {
+                    revision: 4,
+                    layers: body.layers.map(layer => layer.client_uid === 'remote'
+                        ? { ...layer, name: 'Previous server name' } : layer),
+                    markers: body.markers, segments: body.segments
+                } };
+            }
+            return { status: 'success', data: { revision: 2, layers: body.layers, markers: body.markers, segments: body.segments } };
+        }
+    };
+    const end = editor.lastIndexOf('})();');
+    vm.runInNewContext(editor.slice(0, end) + `
+        clearNodes = renderNodes = renderAll = renderSummary = renderLayers = emitProjectState
+            = scheduleTakeoffAutosave = postTakeoffSaveStatus = () => {};
+        calculateTakeoffSummary = () => [];
+        request = async (action, body) => respond(action, body);
+        globalThis.editorTest = { state, loadTakeoff, snapshot, buildSaveTakeoffPayload, performSaveTakeoff,
+            flushTakeoffKeepalive, trackTakeoffObjects };
+    ` + editor.slice(end), sandbox);
+    const runtime = sandbox.editorTest;
+    const payload = () => structuredClone(runtime.buildSaveTakeoffPayload().body);
+    await runtime.loadTakeoff();
+    assert.deepEqual(payload().dirty_layer_ids, []);
+    assert.deepEqual(payload().dirty_object_ids, []);
+    assert.equal(payload().markers[0].layer_client_uid, 'legacy');
+
+    runtime.snapshot();
+    runtime.state.layers[0].name = 'Edited';
+    runtime.state.markers[0].x = 90;
+    assert.deepEqual(payload().dirty_layer_ids, ['legacy']);
+    assert.equal(sandbox.window.projectTakeoffUndo(), true);
+    assert.equal(payload().markers[0].x, 25);
+    assert.deepEqual(payload().dirty_layer_ids, []);
+    assert.deepEqual(payload().dirty_object_ids, ['31']);
+    assert.equal(payload().object_base_versions['31'], 'v1');
+
+    runtime.state.layers[1].name = 'Edited independently';
+    runtime.state.layers[1].metadata_json.catalog_item = runtime.state.layers[1].metadata_json.padding;
+    delete runtime.state.layers[1].metadata_json.padding;
+    runtime.flushTakeoffKeepalive();
+    assert.equal(keepalive[0].partial_keepalive, 1);
+    assert.deepEqual(keepalive[0].dirty_layer_ids, ['remote']);
+    assert.equal(keepalive[0].layers.find(layer => layer.client_uid === 'remote').name, 'Edited independently');
+    assert.deepEqual(keepalive[0].dirty_object_ids, ['31']);
+
+    await runtime.performSaveTakeoff(true, true);
+    assert.deepEqual(writes[0].dirty_layer_ids, ['remote']);
+    assert.deepEqual(payload().dirty_layer_ids, []);
+
+    runtime.snapshot();
+    runtime.trackTakeoffObjects([runtime.state.markers.pop()], true);
+    const deleting = runtime.performSaveTakeoff(true, true);
+    assert.deepEqual(writes[1].deleted_object_ids, ['31']);
+    assert.equal(sandbox.window.projectTakeoffUndo(), true);
+    assert.deepEqual(payload().dirty_object_ids, ['31']);
+    acknowledgeDeletion();
+    await deleting;
+    const restored = payload();
+    assert.deepEqual(restored.dirty_object_ids, ['31']);
+    assert.deepEqual(restored.deleted_object_ids, []);
+    assert.equal(restored.object_base_versions['31'], null);
+    assert.equal(restored.markers[0].x, 25);
+
+    await t.test('an acknowledgement with the right layer ID but stale properties leaves the edit pending', async () => {
+        runtime.state.layers.find(layer => layer.client_uid === 'remote').name = 'Latest local name';
+        staleLayerAcknowledgement = true;
+        try {
+            await assert.rejects(runtime.performSaveTakeoff(true, true), /acknowledg|unsaved/i);
+        } finally {
+            staleLayerAcknowledgement = false;
+        }
+        assert.deepEqual(payload().dirty_layer_ids, ['remote']);
+        await runtime.performSaveTakeoff(true, true);
+        assert.deepEqual(payload().dirty_layer_ids, []);
+    });
+});
+
 test('Takeoff autosave identifies only pages changed by this client', () => {
     assert.match(editor, /const dirtyTakeoffPages = new Set\(\)/);
     assert.match(editor, /dirtyTakeoffPages\.add\(Number\(pageNum \|\| 1\)\)/);
@@ -149,27 +264,27 @@ test('Takeoff autosave identifies only pages changed by this client', () => {
     assert.match(editor, /dirtyTakeoffPageGenerations/);
 });
 
-test('server serializes and merges dirty pages without replacing other sheets', () => {
-    assert.match(api, /function merge_takeoff_pages/);
-    assert.match(api, /SELECT state_json FROM takeoff_estimate_states WHERE estimate_key = \? AND drawing_id = \? LIMIT 1 FOR UPDATE/);
-    assert.match(api, /merge_takeoff_pages\(\$currentSnapshot, \$snapshot, \$dirtyPages\)/);
-    assert.ok(api.indexOf('FOR UPDATE') < api.indexOf('DELETE FROM takeoff_count_markers WHERE layer_id IN'));
-});
-
-test('same-page saves merge by stable object id and detect same-object conflicts', () => {
+test('object saves send stable IDs and the API exposes conflicts', () => {
     assert.match(editor, /dirty_object_ids: \[\.\.\.dirtyTakeoffObjects\.keys\(\)\]/);
     assert.match(editor, /deleted_object_ids: \[\.\.\.deletedTakeoffObjects\.keys\(\)\]/);
-    assert.match(api, /function merge_takeoff_objects/);
-    assert.match(api, /function assert_takeoff_object_versions/);
     assert.match(api, /code' => 'object_conflict'/);
-    assert.match(api, /if \(\$dirtyObjectIds \|\| \$deletedObjectIds\)[\s\S]{0,120}merge_takeoff_objects/);
 });
 
-test('object-only saves merge into the locked server snapshot instead of a stale browser snapshot', () => {
+// Snapshot behavior is exercised by takeoff_save_mutations.test.php.
+test('save and mirror retry merge against their own locked drawing snapshot', () => {
     const saveCase = api.slice(api.indexOf("case 'save_state':"), api.indexOf("case 'save_catalog_item':"));
-    assert.match(saveCase, /if \(!\$dirtyPages && \(\$dirtyObjectIds \|\| \$deletedObjectIds\)\)[\s\S]{0,500}\$snapshot = \$currentSnapshot;/);
-    assert.match(saveCase, /merge_takeoff_objects\(\$snapshot, \['layers' => \$layers/);
-    assert.match(saveCase, /if \(!\$dirtyPages && \(\$dirtyObjectIds \|\| \$deletedObjectIds\)\)[\s\S]{0,120}\$retrySnapshot = \$latestSnapshot;/);
+    const retryStart = saveCase.indexOf('catch (Throwable $mirrorError)');
+    assert.ok(retryStart > 0, 'save_state handles mirror failures');
+    const primary = saveCase.slice(0, retryStart);
+    const retry = saveCase.slice(retryStart);
+    const lock = /SELECT state_json, revision FROM takeoff_estimate_states WHERE estimate_key = \? AND drawing_id = \? LIMIT 1 FOR UPDATE/;
+    const primaryMerge = /merge_takeoff_save_snapshot\(\(array\) \$currentSnapshot, \$incomingSnapshot, \$saveOptions, \$currentRevision\)/;
+    const retryMerge = /merge_takeoff_save_snapshot\(\(array\) \$latestSnapshot, \$incomingSnapshot, \$saveOptions, \(int\) \(\$latestRow\['revision'\] \?\? 0\)\)/;
+    for (const [branch, merge] of [[primary, primaryMerge], [retry, retryMerge]]) {
+        assert.match(branch, lock);
+        assert.match(branch, merge);
+        assert.ok(branch.search(lock) < branch.search(merge), 'merge must follow the drawing lock');
+    }
 });
 
 test('server makes placement retries idempotent before calculating quantities', () => {
