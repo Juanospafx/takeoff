@@ -62,7 +62,7 @@ jobs:
           node tests/takeoff_modal_source_fidelity.test.js
           node tests/takeoff_editable_properties.test.js
           node tests/takeoff_linear_scale_requirement.test.js
-          node --test tests/takeoff_layer_acknowledgement.test.js tests/takeoff_page_concurrency.test.js tests/takeoff_shared_database_persistence.test.js
+          node --test tests/takeoff_autosave_status_context.test.js tests/takeoff_layer_acknowledgement.test.js tests/takeoff_page_concurrency.test.js tests/takeoff_shared_database_persistence.test.js
           php tests/takeoff_save_mutations.test.php
 
       - name: PHP syntax check

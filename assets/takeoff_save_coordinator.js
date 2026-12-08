@@ -63,15 +63,17 @@
 
         function handleStatus(payload = {}) {
             const status = String(payload.status || 'idle');
+            const documentMatches = !payload.drawingId
+                || Number(payload.drawingId) === Number(options.getDocumentId?.() || 0);
+            const estimateMatches = !payload.estimateKey
+                || String(payload.estimateKey) === String(options.getEstimateId?.() || '');
+            if (!documentMatches || !estimateMatches) return { dirty: null, status };
+
             let dirty = null;
             if (status === 'pending' || status === 'saving' || status === 'error') {
                 dirty = true;
             } else if (status === 'saved' && payload.dirty !== true && !options.hasPendingDeletes?.()) {
-                const documentMatches = !payload.drawingId
-                    || Number(payload.drawingId) === Number(options.getDocumentId?.() || 0);
-                const estimateMatches = !payload.estimateKey
-                    || String(payload.estimateKey) === String(options.getEstimateId?.() || '');
-                if (documentMatches && estimateMatches) dirty = false;
+                dirty = false;
             }
             setStatus(status, payload.message || '');
             return { dirty, status };
