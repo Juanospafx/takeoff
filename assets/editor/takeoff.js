@@ -2836,7 +2836,7 @@
             if (!window.confirm(msg)) return;
         }
         snapshot();
-        layer.name = name.trim() || layer.name;
+        applyTakeoffLayerNamePatch(layer, { name: name.trim() || layer.name });
         layer.group_name = group.trim() || 'Ungrouped';
         layer.takeoff_type = nextNorm.type;
         layer.type = nextNorm.type;
@@ -2917,6 +2917,7 @@
         snapshot();
         let targetLayer = null;
         if (state.createLayerMode) {
+            applyTakeoffLayerNamePatch(state.createLayerMode, payload);
             Object.assign(state.createLayerMode, payload);
             state.selectedLayerUid = state.createLayerMode.client_uid;
             targetLayer = state.createLayerMode;
@@ -3947,6 +3948,21 @@
         ]);
     }
 
+    function applyTakeoffLayerNamePatch(layer, patch, fallbackKey = '') {
+        if (patch.name !== undefined) {
+            const previousName = String(layer.name || '');
+            layer.name = String(patch.name);
+            if (layer.name === previousName) return;
+            const integrationKey = String(layer.integration_key || layer.metadata_json?.project_layer_id
+                || layer.client_uid || layer.id || fallbackKey);
+            pendingLayerNameUpdates.set(integrationKey, {
+                integration_key: integrationKey,
+                name: layer.name,
+                generation: ++takeoffDirtyGeneration
+            });
+        }
+    }
+
     function renameLayer(layer) {
         if (!layer) return;
         const renameFn = window.parent?.openRenameModal || window.openRenameModal;
@@ -3958,7 +3974,7 @@
                 onSave: (newName) => {
                     if (!newName || !newName.trim()) return;
                     snapshot();
-                    layer.name = newName.trim();
+                    applyTakeoffLayerNamePatch(layer, { name: newName.trim() });
                     markDirty();
                     renderAll();
                 }
@@ -3968,7 +3984,7 @@
         const name = prompt('Layer name', layer.name || '');
         if (!name) return;
         snapshot();
-        layer.name = name.trim() || layer.name;
+        applyTakeoffLayerNamePatch(layer, { name: name.trim() || layer.name });
         markDirty();
         renderAll();
     }
@@ -4469,7 +4485,7 @@
     }
 
     function validateTakeoffSaveAcknowledgement(data, sentDirtyObjectIds, sentDeletedObjectIds,
-        sentLayerIds, sentDeletedLayerIds, sentLayerFingerprints, sentLayerBaselines) {
+        sentLayerIds, sentDeletedLayerIds, sentLayerFingerprints, sentLayerBaselines, sentLayerNameUpdates) {
         if (!data || !Array.isArray(data.layers) || !Array.isArray(data.markers)
             || !Array.isArray(data.segments) || !Number.isInteger(Number(data.revision))
             || Number(data.revision) < 1) {
@@ -4496,10 +4512,21 @@
             || restoredDeletedLayerIds.length) {
             throw new Error('The server acknowledgement does not contain the complete Takeoff state. Changes remain unsaved.');
         }
+        const explicitlyRenamedLayers = new Set();
+        for (const { integration_key, name } of sentLayerNameUpdates) {
+            const stored = storedLayers.get(String(integration_key));
+            const expectedName = String(name).replace(/^[ \t\n\r\0\v]+|[ \t\n\r\0\v]+$/g, '');
+            if (stored?.name !== expectedName) {
+                throw new Error('The server acknowledgement does not contain the submitted Takeoff layer changes.');
+            }
+            explicitlyRenamedLayers.add(stored);
+        }
         for (const [id, fingerprint] of sentLayerFingerprints) {
             const sent = JSON.parse(fingerprint);
+            const storedLayer = storedLayers.get(id);
+            if (explicitlyRenamedLayers.has(storedLayer)) delete sent.name;
             const base = JSON.parse(sentLayerBaselines.get(id) || '{}');
-            const stored = JSON.parse(takeoffLayerFingerprint(storedLayers.get(id)));
+            const stored = JSON.parse(takeoffLayerFingerprint(storedLayer));
             if (!takeoffLayerChangesAcknowledged(sent, base, stored)) {
                 throw new Error('The server acknowledgement does not contain the submitted Takeoff layer changes.');
             }
@@ -4607,7 +4634,8 @@
         return request('save_state', body).then(res => {
             if (res.status !== 'success') throw new Error(res.msg || 'Save failed');
             const acknowledgement = validateTakeoffSaveAcknowledgement(res.data, sentDirtyObjectIds,
-                sentDeletedObjectIds, sentLayerIds, sentDeletedLayerIds, sentLayerFingerprints, sentLayerBaselines);
+                sentDeletedObjectIds, sentLayerIds, sentDeletedLayerIds, sentLayerFingerprints, sentLayerBaselines,
+                sentLayerNameUpdates);
             const acknowledgedObjects = new Map([...res.data.markers, ...res.data.segments]
                 .map(row => [String(row?.client_uid || ''), row]).filter(([id]) => id));
             takeoffKnownServerRevision = Math.max(takeoffKnownServerRevision, Number(res.data?.revision || 0));
@@ -5661,20 +5689,7 @@
         const prevSubtype = normalizeLinearSubtype(layer.takeoff_subtype || layer.original_takeoff_type || layer.takeoff_type || layer.type);
         let nextType = prevType;
         let nextSubtype = prevSubtype;
-        if (patch.name !== undefined) {
-            const previousName = String(layer.name || '');
-            const nextName = String(patch.name);
-            layer.name = nextName;
-            if (nextName !== previousName) {
-                const integrationKey = String(layer.integration_key || layer.metadata_json?.project_layer_id
-                    || layer.client_uid || layer.id || layerKey);
-                pendingLayerNameUpdates.set(integrationKey, {
-                    integration_key: integrationKey,
-                    name: nextName,
-                    generation: ++takeoffDirtyGeneration
-                });
-            }
-        }
+        applyTakeoffLayerNamePatch(layer, patch, layerKey);
         if (patch.tag !== undefined) {
             layer.tag = String(patch.tag);
             layer.metadata_json = { ...(layer.metadata_json || {}), tag: layer.tag };
