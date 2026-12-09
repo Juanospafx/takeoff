@@ -2412,6 +2412,9 @@ $state = [
         });
 
         function setActiveTab(tab, push = true) {
+            if (tab === 'takeoff' && window._pendingTakeoffDrawingId
+                && Number(window._pendingTakeoffDrawingId) !== Number(ProjectState.selectedDocumentId)
+                && window.deferTakeoffNavigation?.(() => setActiveTab(tab, push))) return;
             ProjectState.activeTab = tab;
             const scrollTabs = ['overview'];
             document.querySelector('.workspace-shell')?.classList.toggle('workspace-scroll-mode', scrollTabs.includes(tab));

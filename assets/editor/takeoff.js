@@ -4684,6 +4684,9 @@
             const receipt = {
                 persisted: true,
                 ...acknowledgement,
+                projectId: body.project_id,
+                drawingId: body.drawing_id,
+                estimateKey: body.estimate_key,
                 dirtyRemaining: hasPendingTakeoffMutations()
             };
             if (!receipt.dirtyRemaining) hasPendingManualCanvasCheckpoint = false;

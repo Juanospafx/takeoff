@@ -2578,7 +2578,12 @@
             renderDocumentsPage();
             const isTakeoffTabActive = document.getElementById('tab-takeoff')?.classList.contains('active');
             if (isTakeoffTabActive) {
-                window.projectTakeoffRefreshDrawings?.(window._pendingTakeoffDrawingId || null);
+                const pendingDrawingId = window._pendingTakeoffDrawingId;
+                if (pendingDrawingId && typeof window.activateTakeoffDocument === 'function') {
+                    window.activateTakeoffDocument(pendingDrawingId);
+                } else {
+                    window.projectTakeoffRefreshDrawings?.(pendingDrawingId || null);
+                }
                 window._pendingTakeoffDrawingId = null;
                 window._pendingTakeoffSync = false;
             }
@@ -4617,20 +4622,27 @@
                     return;
                 }
             }
-            window.ProjectState.selectedDocumentId = takeoffFileId;
-            window.ProjectState.selectedDrawingId = takeoffFileId;
-            if (typeof window.setActiveTab === 'function') window.setActiveTab('takeoff');
-            if (typeof window.projectTakeoffRefreshDrawings === 'function') window.projectTakeoffRefreshDrawings(takeoffFileId);
+            const showTakeoffTab = () => {
+                window._pendingTakeoffDrawingId = null;
+                window._pendingTakeoffSync = false;
+                window.setActiveTab?.('takeoff');
+            };
             if (typeof window.activateTakeoffDocument === 'function') {
-                window.activateTakeoffDocument(takeoffFileId, targetPageNum);
+                window.activateTakeoffDocument(takeoffFileId, targetPageNum, showTakeoffTab);
             } else {
-                const frame = $('takeoffFrame');
-                const empty = $('takeoffEmpty');
-                if (frame) {
-                    frame.src = `editor.php?id=${encodeURIComponent(takeoffFileId)}&embedded=1`;
-                    frame.style.display = 'block';
-                }
-                if (empty) empty.style.display = 'none';
+                const openDrawing = () => {
+                    window.ProjectState.selectedDocumentId = takeoffFileId;
+                    window.ProjectState.selectedDrawingId = takeoffFileId;
+                    const frame = $('takeoffFrame');
+                    const empty = $('takeoffEmpty');
+                    if (frame) {
+                        frame.src = `editor.php?id=${encodeURIComponent(takeoffFileId)}&embedded=1`;
+                        frame.style.display = 'block';
+                    }
+                    if (empty) empty.style.display = 'none';
+                    showTakeoffTab();
+                };
+                if (!window.deferTakeoffNavigation?.(openDrawing)) openDrawing();
             }
         } finally {
             startTakeoffInFlight = false;

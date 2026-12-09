@@ -6433,7 +6433,7 @@
                     }
                     ui.message = 'Estimate created';
                     renderStatus();
-                    if (mode === 'all' && createdEstimate) {
+                    if (mode === 'all' && createdEstimate && String(state.activeEstimateId) === String(createdEstimate.id)) {
                         window.dispatchEvent(new CustomEvent('takeoff:active-estimate-changed', {
                             detail: { projectId: String(projectId || ''), estimateId: createdEstimate.id, cloned: true }
                         }));
@@ -6510,8 +6510,12 @@
 
     function selectEstimate(estimateId) {
         const prevActiveId = String(state.activeEstimateId || '');
-        if (prevActiveId === String(estimateId)) return true;
-        if (window.canChangeTakeoffDrawing?.() === false) return false;
+        if (prevActiveId === String(estimateId)) {
+            window.cancelTakeoffNavigation?.();
+            return true;
+        }
+        if (window.deferTakeoffNavigation?.(() => selectEstimate(estimateId))
+            || (!window.deferTakeoffNavigation && window.canChangeTakeoffDrawing?.() === false)) return false;
         const selected = Workspace.selectEstimate(state, estimateId);
         if (!selected) return false;
         const generation = ++estimateSwitchGeneration;
@@ -6653,7 +6657,7 @@
     });
     window.addEventListener('takeoff:active-estimate-changed', event => {
         if (event.detail?.projectId && String(event.detail.projectId) !== String(projectId)) return;
-        if (event.detail?.source === 'estimating') return;
+        if (event.detail?.source === 'estimating' || event.detail?.cloned) return;
         if (String(state.activeEstimateId || '') === String(event.detail?.estimateId || '')) return;
         selectEstimate(event.detail?.estimateId);
     });
