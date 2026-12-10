@@ -209,11 +209,12 @@
     }
 
     function updateZoomUi(percent) {
-        const nextPercent = Math.max(25, Math.min(400, Number(percent || 100)));
-        const percentText = `${Math.round(nextPercent)}%`;
+        const nextPercent = Math.round(Number(percent ?? 100));
+        if (!Number.isFinite(nextPercent) || nextPercent < 0) return;
+        const percentText = `${nextPercent}%`;
         const slider = $('takeoffZoomSlider');
         const label = $('takeoffZoomPercent');
-        if (slider) slider.value = String(Math.round(nextPercent));
+        if (slider) slider.value = String(Math.max(25, Math.min(400, nextPercent)));
         if (label) label.textContent = percentText;
         const win = takeoffWindow();
         const embeddedZoom = win?.document?.getElementById('zoom-disp');
@@ -9505,7 +9506,7 @@
                 // Editor-originated wheel, trackpad, pinch, and fit changes only
                 // update controls here. Do not call setZoom(), which would send
                 // the same value back into the iframe and create a feedback loop.
-                updateZoomUi(Math.round(Math.max(25, Math.min(400, reportedPercent))));
+                updateZoomUi(reportedPercent);
                 return;
             }
             if (event.data?.type === 'project-takeoff-scale-changed') {

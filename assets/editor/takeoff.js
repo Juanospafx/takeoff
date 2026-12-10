@@ -64,7 +64,8 @@
     let takeoffRemoteSyncInFlight = false;
     let takeoffRemotePollTimer = null;
     let takeoffSaveQueue = Promise.resolve();
-    const activeLinearVertexDrags = new Set();
+    const activeVertexDrags = new Set();
+    const areaPolygonValidity = new WeakMap();
     let deferredTakeoffSnapshot = null;
 
     function layerTrackingKeys(layer) {
@@ -536,13 +537,10 @@
     }
 
     function calculateAreaQuantity(segment) {
-        const points = segment.points_json || [];
-        if (points.length < 3) {
-            segment.measured_area = 0;
-            segment.total_area = 0;
-            segment.total_length = 0;
-            segment.unit = segment.unit || 'sq ft';
-            return 0;
+        const points = segment.points_json;
+        if (!points || !hasSimpleAreaPolygon(points)) {
+            // Historical invalid contours retain their persisted quantity until repaired.
+            return num(segment.total_area ?? segment.total_length ?? num(segment.measured_area) * num(segment.multiplier || 1));
         }
         let pxArea = 0;
         points.forEach((point, index) => {
@@ -570,20 +568,15 @@
 
     function getPlanScale(pageNumber = null) {
         const targetPage = pageNumber !== null && pageNumber !== undefined ? pageNumber : (typeof pageNum !== 'undefined' ? pageNum : null);
-        if (targetPage !== null && window.sheetScales) {
-            const sc = window.sheetScales[targetPage] ?? window.sheetScales[Number(targetPage)] ?? window.sheetScales[String(targetPage)];
-            if (Number(sc) > 0) return Number(sc);
+        if (window.sheetScales) {
+            const scale = Number(window.sheetScales[targetPage]);
+            return Number.isFinite(scale) && scale > 0 ? scale : 0;
         }
         if (typeof window.pixelsPerFoot !== 'undefined' && Number(window.pixelsPerFoot) > 0) {
             return Number(window.pixelsPerFoot);
         }
         if (typeof pixelsPerFoot !== 'undefined' && Number(pixelsPerFoot) > 0) {
             return Number(pixelsPerFoot);
-        }
-        if (window.sheetScales) {
-            for (const k in window.sheetScales) {
-                if (Number(window.sheetScales[k]) > 0) return Number(window.sheetScales[k]);
-            }
         }
         return 0;
     }
@@ -1299,19 +1292,18 @@
         konvaLayer.batchDraw();
     }
 
-    function refreshSegment(segment, draggingHandleIndex = -1) {
+    function refreshSegment(segment) {
         if (!segment.node) return;
         const isArea = String(segment.takeoff_type || segment.type || '').toLowerCase() === 'area';
         segment.node.points((segment.points_json || []).flatMap(p => [p.x, p.y]));
-        if (isArea) calculateAreaQuantity(segment);
-        else calculateLinearLength(segment);
+        const quantity = isArea ? calculateAreaQuantity(segment) : calculateLinearLength(segment);
         const points = segment.points_json || [];
         const mid = points.length >= 2
             ? { x: (points[0].x + points[points.length - 1].x) / 2, y: (points[0].y + points[points.length - 1].y) / 2 }
             : (points[0] || { x: 0, y: 0 });
         segment.labelNode.position({ x: mid.x + 8, y: mid.y - 18 });
         const segSubtype = normalizeLinearSubtype(segment.takeoff_subtype || segment.takeoff_type || segment.type);
-        let segLabelText = isArea ? formatAreaLabel(segment.total_area) : formatFeetLabel(segment.total_length);
+        let segLabelText = isArea ? formatAreaLabel(quantity) : formatFeetLabel(segment.total_length);
         if (!isArea && segSubtype === 'linear_avg_with_drop') {
             segLabelText = `${Math.round(num(segment.horizontal_length || 0))} ft`;
         } else if (!isArea && segSubtype === 'count_by_distance') {
@@ -1319,7 +1311,7 @@
         }
         segment.labelNode.text(segLabelText);
         (segment.handles || []).forEach((handle, index) => {
-            if (index !== draggingHandleIndex && segment.points_json[index]) {
+            if (segment.points_json[index]) {
                 handle.position(segment.points_json[index]);
             }
         });
@@ -1562,7 +1554,7 @@
         if (segment.node) segment.node.destroy();
         if (segment.labelNode) segment.labelNode.destroy();
         (segment.handles || []).forEach(handle => {
-            finishLinearVertexDrag(handle);
+            finishVertexDrag(handle);
             handle.destroy();
         });
         delete segment.node;
@@ -1570,14 +1562,57 @@
         delete segment.handles;
     }
 
+    function isSimpleAreaPolygon(points) {
+        const count = points.length;
+        if (count < 3 || points.some(point => !Number.isFinite(point.x) || !Number.isFinite(point.y))) return false;
+        const turn = (a, b, c) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        const between = (a, b, p) =>
+            p.x >= Math.min(a.x, b.x) && p.x <= Math.max(a.x, b.x)
+            && p.y >= Math.min(a.y, b.y) && p.y <= Math.max(a.y, b.y);
+        for (let i = 0; i < count; i++) {
+            const a = points[i];
+            const b = points[(i + 1) % count];
+            const c = points[(i + 2) % count];
+            if (a.x === b.x && a.y === b.y) return false;
+            // Collinear adjacent edges may continue in the same direction, but may not double back.
+            if (turn(a, b, c) === 0 && (a.x - b.x) * (c.x - b.x) + (a.y - b.y) * (c.y - b.y) > 0) return false;
+            for (let j = i + 2; j < count; j++) {
+                if (i === 0 && j === count - 1) continue;
+                const p = points[j];
+                const q = points[(j + 1) % count];
+                const ap = turn(a, b, p);
+                const aq = turn(a, b, q);
+                const pa = turn(p, q, a);
+                const pb = turn(p, q, b);
+                if ((ap > 0 && aq < 0 || ap < 0 && aq > 0) && (pa > 0 && pb < 0 || pa < 0 && pb > 0)
+                    || ap === 0 && between(a, b, p) || aq === 0 && between(a, b, q)
+                    || pa === 0 && between(p, q, a) || pb === 0 && between(p, q, b)) return false;
+            }
+        }
+        return true;
+    }
+
+    function hasSimpleAreaPolygon(points) {
+        if (!areaPolygonValidity.has(points)) areaPolygonValidity.set(points, isSimpleAreaPolygon(points));
+        return areaPolygonValidity.get(points);
+    }
+
+    function validateAreaPolygon(points) {
+        if (hasSimpleAreaPolygon(points)) return true;
+        showToast('An area needs at least three vertices and edges that do not cross or overlap.', 'warning');
+        return false;
+    }
+
     function insertSegmentVertex(segment, point) {
         const points = segment.points_json || [];
         if (points.length < 2 || isElementLocked(segment)) return false;
+        const isArea = String(segment.takeoff_type || segment.type || '').toLowerCase() === 'area';
         let insertAt = 1;
         let nearest = Infinity;
-        for (let index = 0; index < points.length - 1; index += 1) {
+        const edgeCount = isArea ? points.length : points.length - 1;
+        for (let index = 0; index < edgeCount; index += 1) {
             const start = points[index];
-            const end = points[index + 1];
+            const end = points[(index + 1) % points.length];
             const dx = end.x - start.x;
             const dy = end.y - start.y;
             const lengthSquared = dx * dx + dy * dy;
@@ -1590,8 +1625,12 @@
                 insertAt = index + 1;
             }
         }
+        const vertex = { x: point.x, y: point.y };
+        const proposed = isArea ? [...points.slice(0, insertAt), vertex, ...points.slice(insertAt)] : null;
+        if (proposed && !validateAreaPolygon(proposed)) return false;
         snapshot();
-        segment.points_json.splice(insertAt, 0, { x: point.x, y: point.y });
+        if (proposed) segment.points_json = proposed;
+        else points.splice(insertAt, 0, vertex);
         segment.updatedAt = timestamp();
         segment.updated_at = segment.updatedAt;
         destroySegmentNodes(segment);
@@ -1668,30 +1707,37 @@
             handle.on('dragstart', (e) => {
                 e.cancelBubble = true;
                 handle.moveToTop();
-                snapshot();
-                if (!isArea) activeLinearVertexDrags.add(handle);
+                if (!isArea) snapshot();
+                activeVertexDrags.add(handle);
             });
             handle.on('dragmove', (e) => {
                 e.cancelBubble = true;
                 const position = handle.position();
-                if (!isArea) {
-                    // Only the canvas preview moves. Autosave reads the last committed geometry.
-                    line.points(segment.points_json.flatMap((point, vertexIndex) =>
-                        vertexIndex === index ? [position.x, position.y] : [point.x, point.y]));
-                    konvaLayer.batchDraw();
-                    return;
-                }
-                segment.points_json[index] = { x: position.x, y: position.y };
-                refreshSegment(segment, index);
-                renderProperties();
-                emitProjectState();
+                // Only the canvas preview moves. Autosave reads the last committed geometry.
+                line.points(segment.points_json.flatMap((point, vertexIndex) =>
+                    vertexIndex === index ? [position.x, position.y] : [point.x, point.y]));
+                konvaLayer.batchDraw();
             });
             handle.on('dragend', (e) => {
                 e.cancelBubble = true;
-                if (!isArea && !activeLinearVertexDrags.has(handle)) return;
+                if (!activeVertexDrags.has(handle)) return;
                 try {
                     const position = handle.position();
-                    segment.points_json[index] = { x: position.x, y: position.y };
+                    const point = { x: position.x, y: position.y };
+                    if (isArea) {
+                        const proposed = segment.points_json.slice();
+                        proposed[index] = point;
+                        if (!validateAreaPolygon(proposed)) {
+                            handle.position(segment.points_json[index]);
+                            line.points(segment.points_json.flatMap(point => [point.x, point.y]));
+                            konvaLayer.batchDraw();
+                            return;
+                        }
+                        snapshot();
+                        segment.points_json = proposed;
+                    } else {
+                        segment.points_json[index] = point;
+                    }
                     segment.updatedAt = timestamp();
                     segment.updated_at = segment.updatedAt;
                     trackTakeoffObjects([{ type: 'segment', ref: segment }]);
@@ -1699,7 +1745,7 @@
                     renderProperties();
                     markDirty({ objectsTracked: true });
                 } finally {
-                    if (!isArea) finishLinearVertexDrag(handle);
+                    finishVertexDrag(handle);
                 }
             });
             handle.on('mouseenter', () => {
@@ -1711,8 +1757,11 @@
             handle.on('dblclick dbltap', (e) => {
                 e.cancelBubble = true;
                 if (segment.points_json.length <= 2) return;
+                const proposed = isArea ? segment.points_json.filter((_, pointIndex) => pointIndex !== index) : null;
+                if (proposed && !validateAreaPolygon(proposed)) return;
                 snapshot();
-                segment.points_json.splice(index, 1);
+                if (proposed) segment.points_json = proposed;
+                else segment.points_json.splice(index, 1);
                 destroySegmentNodes(segment);
                 createSegmentNode(segment);
                 selectElement('segment', segment);
@@ -2316,6 +2365,9 @@
         }
         const last = state.draftArea.points[state.draftArea.points.length - 1];
         if (Math.hypot(pos.x - last.x, pos.y - last.y) < 0.5) return;
+        if (state.draftArea.points.length >= 3) {
+            return finishArea([...state.draftArea.points, pos]);
+        }
         state.draftArea.points.push(pos);
         const vertex = createVertexHandleNode(pos, 'area', layer.color || '#2563eb', handleR, handleStroke, {
             draggable: false,
@@ -2326,9 +2378,6 @@
         konvaLayer.add(vertex);
         updateAreaDraftPreview(state.draftArea.points);
         konvaLayer.batchDraw();
-        if (state.draftArea.points.length >= 4) {
-            finishArea();
-        }
     }
 
     function destroyAreaDraftNodes() {
@@ -2341,8 +2390,8 @@
         flushKonvaCanvasDraw();
     }
 
-    function finishArea() {
-        if (!state.draftArea || state.draftArea.points.length < 3) return false;
+    function finishArea(points = state.draftArea?.points) {
+        if (!state.draftArea || points.length < 3) return false;
         if (!requirePlanScale('area')) {
             destroyAreaDraftNodes();
             return false;
@@ -2352,6 +2401,7 @@
             showToast('Select a takeoff layer before drawing.', 'error');
             return false;
         }
+        if (!validateAreaPolygon(points)) return false;
         snapshot();
         const segment = {
             client_uid: uid(),
@@ -2361,7 +2411,7 @@
             takeoff_type: 'area',
             type: 'area',
             page_number: Number(pageNum || 1),
-            points_json: state.draftArea.points.map(p => ({ ...p })),
+            points_json: points.map(p => ({ ...p })),
             measured_area: 0,
             multiplier: layerMultiplier(layer),
             total_area: 0,
@@ -3850,7 +3900,7 @@
 
     function deactivateLayerForInsert() {
         if (state.draftLine) finishLinear();
-        if (state.draftArea) finishArea();
+        if (state.draftArea && !finishArea()) destroyAreaDraftNodes();
         state.selectedLayerUid = null;
         state.selectedLayerUids.clear();
         state.continuousTool = false;
@@ -4109,7 +4159,7 @@
         const locked = isElementLocked(ref);
         const isArea = type === 'segment' && String(ref.takeoff_type || ref.type || '').toLowerCase() === 'area';
         const measuredLabel = type === 'marker' ? 'Quantity' : (isArea ? 'Area' : 'Length');
-        const measuredValue = type === 'marker' ? num(ref.quantity) : (isArea ? num(ref.total_area) : num(ref.total_length));
+        const measuredValue = type === 'marker' ? num(ref.quantity) : (isArea ? calculateAreaQuantity(ref) : num(ref.total_length));
         el.innerHTML = `
             <div class="takeoff-panel-header"><div class="takeoff-title">Properties</div><span class="takeoff-list-meta">${type}</span></div>
             <div class="takeoff-panel-section">
@@ -4291,11 +4341,11 @@
     }
 
     function hasActiveTakeoffGesture() {
-        return Boolean(state.draftLine || state.draftArea || activeLinearVertexDrags.size);
+        return Boolean(state.draftLine || state.draftArea || activeVertexDrags.size);
     }
 
-    function finishLinearVertexDrag(handle) {
-        if (activeLinearVertexDrags.delete(handle)) scheduleDeferredTakeoffSnapshot();
+    function finishVertexDrag(handle) {
+        if (activeVertexDrags.delete(handle)) scheduleDeferredTakeoffSnapshot();
     }
 
     function scheduleDeferredTakeoffSnapshot() {
@@ -5327,8 +5377,7 @@
             return true;
         }
         if (state.draftArea?.points.length >= 3) {
-            finishArea();
-            return true;
+            return finishArea();
         }
         return false;
     };
@@ -5349,10 +5398,7 @@
             return 'cancelled';
         }
         if (state.draftArea) {
-            if (state.draftArea.points?.length >= 3) {
-                finishArea();
-                return 'finished';
-            }
+            if (finishArea()) return 'finished';
             clearDrafts();
             return 'cancelled';
         }
@@ -5395,11 +5441,7 @@
                 }
             }
             if (state.draftArea) {
-                if (state.draftArea.points?.length >= 3) {
-                    finishArea();
-                } else {
-                    clearDrafts();
-                }
+                if (!finishArea()) clearDrafts();
             }
             flushPendingProjectStateEmit();
             setTool('smart');
@@ -5940,8 +5982,7 @@
     };
 
     window.projectTakeoffFitToView = function () {
-        if (typeof fitPdfToView === 'function') {
-            fitPdfToView(true);
+        if (typeof fitPdfToView === 'function' && fitPdfToView(true)) {
             return window.projectTakeoffGetZoom();
         }
         return null;

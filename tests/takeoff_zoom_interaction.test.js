@@ -8,6 +8,7 @@ const { JSDOM } = require('jsdom');
 const editor = fs.readFileSync(path.join(__dirname, '..', 'assets', 'editor', 'runtime.js'), 'utf8');
 const takeoff = fs.readFileSync(path.join(__dirname, '..', 'assets', 'editor', 'takeoff.js'), 'utf8');
 const project = fs.readFileSync(path.join(__dirname, '..', 'assets', 'project_takeoff.js'), 'utf8');
+const dashboard = fs.readFileSync(path.join(__dirname, '..', 'pages', 'project_dashboard.php'), 'utf8');
 const viewerController = fs.readFileSync(path.join(__dirname, '..', 'assets', 'takeoff_viewer_controller.js'), 'utf8');
 
 function bodyAfter(source, marker, endMarker) {
@@ -145,6 +146,58 @@ test('the parent mirrors editor zoom into controls without feeding it back to th
     assert.match(updateUi, /takeoffZoomSlider/);
     assert.match(updateUi, /takeoffZoomPercent/);
     assert.doesNotMatch(updateUi, /projectTakeoffSetZoom|setZoom\(/);
+});
+
+test('zoom reported by the editor below 25% stays visible in both indicators', () => {
+    const { window } = new JSDOM('<input id="takeoffZoomSlider" type="range" min="25" max="400"><span id="takeoffZoomPercent"></span><iframe></iframe>');
+    try {
+        const editorWindow = window.document.querySelector('iframe').contentWindow;
+        editorWindow.document.body.innerHTML = '<span id="zoom-disp"></span>';
+        const $ = id => window.document.getElementById(id);
+        const handler = bodyAfter(project, "if (event.data?.type === 'project-takeoff-zoom-changed')", "if (event.data?.type !== 'takeoff-editor-ready')");
+        const updateUi = bodyAfter(project, 'function updateZoomUi', 'function currentZoomPercent');
+        vm.runInNewContext(`${updateUi}\nwindow.addEventListener('message', event => { ${handler} });`, {
+            window, $, takeoffWindow: () => editorWindow
+        });
+        window.dispatchEvent(new window.MessageEvent('message', {
+            source: editorWindow, data: { type: 'project-takeoff-zoom-changed', payload: { percent: 18 } }
+        }));
+        assert.equal($('takeoffZoomPercent').textContent, '18%');
+        assert.equal(editorWindow.document.getElementById('zoom-disp').textContent, '18%');
+        assert.equal($('takeoffZoomSlider').value, '25');
+    } finally {
+        window.close();
+    }
+});
+
+test('editor zoom below 25% updates both labels and preserves the command floor', () => {
+    const controlsMarkup = dashboard.match(/<input id="takeoffZoomSlider"[^>]*>\s*<span id="takeoffZoomPercent"[^>]*>[^<]*<\/span>/)?.[0];
+    assert.ok(controlsMarkup);
+    const controlsDom = JSDOM.fragment(controlsMarkup);
+    const slider = controlsDom.querySelector('#takeoffZoomSlider');
+    const label = controlsDom.querySelector('#takeoffZoomPercent');
+    const embedded = { textContent: '12%' };
+    const editorWindow = { document: { getElementById: () => embedded } };
+    const calls = [];
+    const context = vm.createContext({
+        $: id => ({ takeoffZoomSlider: slider, takeoffZoomPercent: label }[id]),
+        takeoffWindow: () => editorWindow,
+        callEditor(command, percent) { calls.push([command, percent]); return percent; }
+    });
+    const controls = bodyAfter(project, 'function setZoom(percent)', 'function currentZoomPercent');
+    const message = bodyAfter(project, "if (event.data?.type === 'project-takeoff-zoom-changed')", "if (event.data?.type === 'project-takeoff-scale-changed')");
+    vm.runInContext(controls + '\nfunction handleMessage(event) { ' + message + ' }', context);
+    context.handleMessage({ source: editorWindow, data: { type: 'project-takeoff-zoom-changed', payload: { percent: 12 } } });
+    assert.equal(label.textContent, '12%');
+    assert.equal(embedded.textContent, '12%');
+    assert.notEqual(label.style.display, 'none');
+    assert.equal(label.hidden, false);
+    assert.equal(slider.value, '25');
+    assert.deepEqual(calls, []);
+
+    context.setZoom(12);
+    assert.deepEqual(calls, [['projectTakeoffSetZoom', 25]]);
+    assert.equal(label.textContent, '25%');
 });
 
 test('buttons and slider remain command paths into the editor', () => {

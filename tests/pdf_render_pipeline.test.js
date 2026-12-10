@@ -8,10 +8,120 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'assets', 'editor', 'r
 const takeoffSource = fs.readFileSync(path.join(__dirname, '..', 'assets', 'editor', 'takeoff.js'), 'utf8');
 const parentSource = fs.readFileSync(path.join(__dirname, '..', 'assets', 'project_takeoff.js'), 'utf8');
 
+test('Fit centers an image drawing using its world dimensions', () => {
+    const start = source.indexOf('function fitPdfToView(');
+    const end = source.indexOf('function pdfRenderScaleForViewport(', start);
+    const transforms = [];
+    const sandbox = {
+        pdfWorldWidth: 0, pdfWorldHeight: 0, pdfFitZoom: 0, hasInitialPdfFit: false,
+        PDF_PADDING: 20, useKonvaRuler: false,
+        wrapperHasSize: () => true,
+        getCanvasWrapper: () => ({ clientWidth: 640, clientHeight: 440 }),
+        canvas: {
+            backgroundImage: { width: 1200, height: 400, getScaledWidth: () => 1200, getScaledHeight: () => 400 },
+            getZoom: () => 2,
+            setViewportTransform: transform => transforms.push(Array.from(transform)),
+            requestRenderAll() {}
+        },
+        notifyTakeoffZoomChanged() {},
+        updateTextScales() {}
+    };
+    vm.runInNewContext(source.slice(start, end) + '\nfitPdfToView(true);', sandbox);
+    assert.deepEqual(transforms, [[0.5, 0, 0, 0.5, 20, 120]]);
+});
+
+test('a newly selected sheet has no scale while its calibration loads', async () => {
+    const start = source.indexOf('async function loadCalibrationForPage(');
+    const end = source.indexOf('function saveCalibrationForPage(', start);
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const sandbox = {
+        pageNum: 2, pixelsPerFoot: 12, scaleMutationEpoch: 0,
+        fileId: 9, takeoffEstimateKey: 'estimate',
+        window: { pixelsPerFoot: 12, sheetScales: { 1: 12 } },
+        takeoffScaleRequest: () => pending,
+        setScaleDisplay() {}, refreshMeasureLabels() {}
+    };
+    const loadScale = vm.runInNewContext(source.slice(start, end) + '\nloadCalibrationForPage', sandbox);
+    const load = loadScale(false);
+    assert.equal(sandbox.window.pixelsPerFoot, 0);
+    finish(null);
+    await load;
+    assert.equal(sandbox.window.sheetScales[2], 0);
+    assert.equal(sandbox.window.sheetScales[1], 12);
+});
+
 test('PDF zoom refresh remains silent while the existing background is visible', () => {
     assert.match(source, /const isBackgroundRefresh = !loadAnnotations && !!canvas\.backgroundImage/);
     assert.match(source, /if \(!isBackgroundRefresh\) showDrawingLoading\(true\)/);
     assert.match(source, /if \(isBackgroundRefresh\) return/);
+});
+
+test('annotated download keeps the requested sheet and marks after navigation', async () => {
+    const start = source.indexOf('window.projectTakeoffDownloadAnnotatedDrawing =');
+    const end = source.indexOf('function showToast(', start);
+    const rendered = [];
+    let finishPage;
+    const pendingPage = new Promise(resolve => { finishPage = resolve; });
+    const ctx = { fillRect() {}, scale() {}, drawImage() {} };
+    const sandbox = {
+        runtimeFilename: 'Drawings.pdf', pageNum: 1, pdfWorldWidth: 600, pdfWorldHeight: 400,
+        PDF_DETAIL_MAX_DIMENSION: 4096, PDF_DETAIL_MAX_PIXELS: 8_000_000,
+        activePageSwitch: null, konvaLayer: null, console, showToast() {},
+        canvas: { backgroundImage: {}, getObjects: () => [{ render: () => rendered.push(sandbox.pageNum) }] },
+        pdfDoc: { getPage: async page => { rendered.push(`pdf-${page}`); return pendingPage; } },
+        document: { createElement: () => ({ getContext: () => ctx, toDataURL: () => '' }) },
+        window: { jspdf: { jsPDF: class { addImage() {} save(name) { rendered.push(name); } } } }
+    };
+    vm.runInNewContext(source.slice(start, end), sandbox);
+    const download = sandbox.window.projectTakeoffDownloadAnnotatedDrawing();
+    sandbox.pageNum = 2;
+    finishPage({
+        getViewport: ({ scale }) => ({ width: 600 * scale, height: 400 * scale }),
+        render: () => ({ promise: Promise.resolve() })
+    });
+    assert.equal(await download, true);
+    assert.ok(rendered.includes('pdf-1'));
+    assert.ok(rendered.includes('Drawings_Sheet_1_with_takeoff.pdf'));
+    assert.deepEqual(rendered.filter(Number.isInteger), [1]);
+});
+
+test('failed overlay export restores the live Konva layer and selection handles', async () => {
+    const start = source.indexOf('window.projectTakeoffDownloadAnnotatedDrawing =');
+    const end = source.indexOf('function showToast(', start);
+    const originalPosition = { x: 20, y: 30 };
+    const originalScale = { x: 0.8, y: 0.8 };
+    let position = originalPosition;
+    let scale = originalScale;
+    let visible = false;
+    let rasterSize;
+    const notices = [];
+    const sandbox = {
+        pageNum: 1, runtimeFilename: 'Plan.png', pdfDoc: null,
+        PDF_DETAIL_MAX_DIMENSION: 4096, PDF_DETAIL_MAX_PIXELS: 8_000_000,
+        console: { error() {} },
+        showToast: (_, type) => notices.push(type),
+        canvas: { backgroundImage: { getElement: () => ({ width: 12000, height: 8000 }) }, getObjects: () => [] },
+        document: { createElement: () => ({ getContext: () => ({ drawImage() {} }) }) },
+        konvaLayer: {
+            find: () => [{ visible(next) { if (next !== undefined) visible = next; return visible; } }],
+            position(next) { if (next) position = next; return position; },
+            scale(next) { if (next) scale = next; return scale; },
+            toCanvas({ width, height }) {
+                rasterSize = { width, height };
+                throw new Error('Cannot rasterize overlay');
+            },
+            batchDraw() {}
+        },
+        window: {}
+    };
+    vm.runInNewContext(source.slice(start, end), sandbox);
+    assert.equal(await sandbox.window.projectTakeoffDownloadAnnotatedDrawing(), false);
+    assert.equal(position, originalPosition);
+    assert.equal(scale, originalScale);
+    assert.equal(visible, false);
+    assert.ok(rasterSize.width <= 4096 && rasterSize.width * rasterSize.height <= 8_000_000);
+    assert.equal(notices.at(-1), 'error');
 });
 
 test('PDF detail waits for zoom to settle and follows the visible region', () => {
