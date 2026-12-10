@@ -1960,7 +1960,7 @@
                 panContainer.addEventListener('pointerdown', evt => {
                     // Annotation placement owns the complete first gesture, even if
                     // the previously selected tool was Hand/Pan.
-                    if (pendingPlacementTool) return;
+                    if (pendingPlacementTool || (evt.pointerType === 'touch' && lastPinchCenter)) return;
                     const panActive = konvaPanMode || konvaTemporaryPan
                         || Boolean(window.projectTakeoffIsPanModeActive?.());
                     if (!panActive || (evt.button !== 0 && evt.button !== 1 && evt.button !== 2)) return;
@@ -1973,6 +1973,7 @@
                     try { panContainer.setPointerCapture(evt.pointerId); } catch (e) { }
                 }, true);
                 panContainer.addEventListener('pointermove', evt => {
+                    if (evt.pointerType === 'touch' && lastPinchCenter) return;
                     if (!konvaIsPanning || !panStart) return;
                     evt.preventDefault();
                     evt.stopImmediatePropagation();
@@ -2412,30 +2413,35 @@
         window.projectTakeoffDeleteSelectedAnnotation = deleteSelected;
 
         // --- PINCH ZOOM & PAN (GESTOS TÃCTILES MEJORADOS) ---
-        const canvasWrapper = document.querySelector('.upper-canvas');
+        const pinchSurface = document.getElementById('canvas-wrapper');
+        const fabricSurface = document.querySelector('.upper-canvas');
         let lastDist = 0;
-        let lastClientX = 0;
-        let lastClientY = 0;
+        let lastPinchCenter = null;
 
-        if (canvasWrapper) {
-            canvasWrapper.addEventListener('touchstart', function (e) {
+        if (pinchSurface && fabricSurface) {
+            pinchSurface.addEventListener('touchstart', function (e) {
                 if (e.touches.length === 2) {
+                    window.releaseTakeoffPointerState?.();
                     // Calcular distancia inicial
                     const dx = e.touches[0].clientX - e.touches[1].clientX;
                     const dy = e.touches[0].clientY - e.touches[1].clientY;
                     lastDist = Math.sqrt(dx * dx + dy * dy);
 
                     // Calcular centro inicial para el Pan
-                    lastClientX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-                    lastClientY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+                    lastPinchCenter = {
+                        clientX: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+                        clientY: (e.touches[0].clientY + e.touches[1].clientY) / 2
+                    };
 
                     e.preventDefault();
+                    e.stopPropagation();
                 }
-            }, { passive: false });
+            }, { capture: true, passive: false });
 
-            canvasWrapper.addEventListener('touchmove', function (e) {
+            pinchSurface.addEventListener('touchmove', function (e) {
                 if (e.touches.length === 2) {
                     e.preventDefault();
+                    e.stopPropagation();
 
                     // 1. CALCULAR ZOOM (Escala)
                     const dx = e.touches[0].clientX - e.touches[1].clientX;
@@ -2443,44 +2449,47 @@
                     const dist = Math.sqrt(dx * dx + dy * dy);
 
                     // 2. CALCULAR PAN (Movimiento)
-                    const currentClientX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-                    const currentClientY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-
-                    const deltaX = currentClientX - lastClientX;
-                    const deltaY = currentClientY - lastClientY;
-
-                    // Aplicar Pan (Mover el canvas)
-                    const vpt = canvas.viewportTransform;
-                    vpt[4] += deltaX;
-                    vpt[5] += deltaY;
-                    clampViewportTransform(vpt);
+                    const center = {
+                        clientX: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+                        clientY: (e.touches[0].clientY + e.touches[1].clientY) / 2
+                    };
 
                     // Aplicar Zoom
-                    if (lastDist > 0) {
+                    if (lastPinchCenter && lastDist > 0) {
                         const scale = dist / lastDist;
                         let newZoom = canvas.getZoom() * scale;
                         const minZoom = Math.min(0.25, pdfFitZoom ? pdfFitZoom * 0.5 : 0.25);
-                        if (newZoom > 4.0) newZoom = 4.0; if (newZoom < minZoom) newZoom = minZoom;
+                        newZoom = Math.max(minZoom, Math.min(4, newZoom));
 
-                        // Zoom hacia el punto central de los dedos
-                        const point = new fabric.Point(currentClientX, currentClientY);
+                        const rect = fabricSurface.getBoundingClientRect();
+                        const scaleX = rect.width ? canvas.getWidth() / rect.width : 1;
+                        const scaleY = rect.height ? canvas.getHeight() / rect.height : 1;
+                        const point = new fabric.Point(
+                            (center.clientX - rect.left) * scaleX,
+                            (center.clientY - rect.top) * scaleY
+                        );
+                        const vpt = canvas.viewportTransform;
+                        vpt[4] += (center.clientX - lastPinchCenter.clientX) * scaleX;
+                        vpt[5] += (center.clientY - lastPinchCenter.clientY) * scaleY;
+                        // Fabric commits through the clamped setViewportTransform.
                         canvas.zoomToPoint(point, newZoom);
-                        clampViewportTransform(canvas.viewportTransform);
-                        canvas.setViewportTransform(canvas.viewportTransform);
                         notifyTakeoffZoomChanged('pinch');
-                        updateTextScales(newZoom);
-                        if (useKonvaRuler) syncKonvaToFabric();
-                        schedulePdfRerender();
+                        scheduleViewportFrameUpdate(canvas.getZoom(), center);
                     }
 
                     // Actualizar referencias para el siguiente frame
                     lastDist = dist;
-                    lastClientX = currentClientX;
-                    lastClientY = currentClientY;
-
-                    canvas.requestRenderAll();
+                    lastPinchCenter = center;
                 }
-            }, { passive: false });
+            }, { capture: true, passive: false });
+
+            function resetPinch() {
+                lastDist = 0;
+                lastPinchCenter = null;
+            }
+            // Keep end/cancel available to the canvas gesture cleanup handlers.
+            pinchSurface.addEventListener('touchend', resetPinch, { capture: true, passive: true });
+            pinchSurface.addEventListener('touchcancel', resetPinch, { capture: true, passive: true });
         }
 
         canvas.on('mouse:up', function (opt) {
