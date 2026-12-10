@@ -270,12 +270,15 @@ function pew_save_workspace_state(PDO $pdo, $estimateId, $projectId, $clientId, 
     // the same estimate-scoped authority without changing client revisions.
     $registryStmt = $pdo->prepare('SELECT state_json FROM estimate_workspace_states WHERE estimate_id=? LIMIT 1 FOR UPDATE');
     $registryStmt->execute(array($estimateId));
-    $storedWorkspace = json_decode((string)($registryStmt->fetchColumn() ?: '{}'), true);
-    $incomingWorkspace = json_decode((string)$encoded, true);
-    if (is_array($storedWorkspace) && isset($storedWorkspace['takeoffLayerNames']) && is_array($incomingWorkspace)) {
-        $incomingWorkspace['takeoffLayerNames'] = $storedWorkspace['takeoffLayerNames'];
-        $preserved = json_encode($incomingWorkspace, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if ($preserved !== false) $encoded = $preserved;
+    $storedWorkspace = json_decode((string)($registryStmt->fetchColumn() ?: '{}'));
+    $incomingWorkspace = json_decode((string)$encoded);
+    if ($incomingWorkspace instanceof stdClass
+        && (property_exists($incomingWorkspace, 'takeoffLayerNames') || isset($storedWorkspace->takeoffLayerNames))) {
+        unset($incomingWorkspace->takeoffLayerNames);
+        if (isset($storedWorkspace->takeoffLayerNames)) {
+            $incomingWorkspace->takeoffLayerNames = $storedWorkspace->takeoffLayerNames;
+        }
+        $encoded = json_encode($incomingWorkspace, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
     }
     // Remove only mappings whose target no longer represents a live estimate.
     // This prevents a stale unique (project_id, client_estimate_id) row from

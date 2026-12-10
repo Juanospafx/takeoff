@@ -766,6 +766,8 @@ function normalize_takeoff_layer_name_updates($raw): array
         return [];
     $updates = [];
     foreach ($raw as $key => $entry) {
+        if ($entry instanceof stdClass)
+            $entry = (array) $entry;
         $integrationKey = is_array($entry)
             ? trim((string) ($entry['integration_key'] ?? $entry['key'] ?? ''))
             : trim((string) $key);
@@ -792,37 +794,42 @@ function apply_layer_name_updates_to_snapshot(array $snapshot, array $updates): 
     return $snapshot;
 }
 
-function lock_takeoff_layer_name_registry(PDO $pdo, int $projectId, string $estimateKey, array $updates): array
+function fetch_takeoff_layer_name_workspace(PDO $pdo, int $projectId, string $estimateKey, bool $forUpdate = false): ?array
 {
     if ($projectId <= 0 || $estimateKey === '' || !takeoff_table_exists($pdo, 'estimate_workspace_states'))
-        return $updates;
+        return null;
+    $lock = $forUpdate ? ' FOR UPDATE' : '';
     $stmt = $pdo->prepare(
         "SELECT estimate_id, state_json
          FROM estimate_workspace_states
          WHERE project_id = ? AND client_estimate_id = ?
          ORDER BY estimate_id
-         LIMIT 1 FOR UPDATE"
+         LIMIT 1{$lock}"
     );
     $stmt->execute([$projectId, $estimateKey]);
-    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+}
+
+function lock_takeoff_layer_name_registry(PDO $pdo, int $projectId, string $estimateKey, array $updates): ?array
+{
+    $row = fetch_takeoff_layer_name_workspace($pdo, $projectId, $estimateKey, true);
     if (!$row)
-        return $updates;
-    $workspace = json_decode((string) ($row['state_json'] ?? '{}'), true);
-    if (!is_array($workspace))
-        $workspace = [];
-    $registry = normalize_takeoff_layer_name_updates($workspace['takeoffLayerNames'] ?? []);
-    foreach ($updates as $integrationKey => $name)
-        $registry[$integrationKey] = $name;
-    if ($updates) {
-        $workspace['takeoffLayerNames'] = $registry;
+        return null;
+    $workspace = json_decode((string) ($row['state_json'] ?? '{}'));
+    if (!$workspace instanceof stdClass)
+        $workspace = new stdClass();
+    $registry = normalize_takeoff_layer_name_updates((array) ($workspace->takeoffLayerNames ?? []));
+    $merged = array_replace($registry, $updates);
+    if ($merged !== $registry) {
+        $workspace->takeoffLayerNames = (object) $merged;
         $workspaceColumns = takeoff_columns($pdo, 'estimate_workspace_states');
-        $touchUpdatedAt = in_array('updated_at', $workspaceColumns, true)
-            ? ', updated_at = CURRENT_TIMESTAMP'
+        $preserveUpdatedAt = in_array('updated_at', $workspaceColumns, true)
+            ? ', updated_at = updated_at'
             : '';
-        $update = $pdo->prepare("UPDATE estimate_workspace_states SET state_json = ?{$touchUpdatedAt} WHERE estimate_id = ?");
-        $update->execute([json_value($workspace) ?? '{}', (int) $row['estimate_id']]);
+        $update = $pdo->prepare("UPDATE estimate_workspace_states SET state_json = ?{$preserveUpdatedAt} WHERE estimate_id = ?");
+        $update->execute([json_encode($workspace, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR), (int) $row['estimate_id']]);
     }
-    return $registry;
+    return $merged;
 }
 
 function apply_explicit_takeoff_layer_name_updates(PDO $pdo, int $projectId, string $estimateKey, array $updates): void
@@ -831,12 +838,12 @@ function apply_explicit_takeoff_layer_name_updates(PDO $pdo, int $projectId, str
         return;
     $hasProjectId = in_array('project_id', takeoff_columns($pdo, 'takeoff_layers'), true);
     $updateLayer = $hasProjectId
-        ? $pdo->prepare("UPDATE takeoff_layers SET name = ? WHERE project_id = ? AND estimate_key = ? AND integration_key = ? AND deleted_at IS NULL")
-        : $pdo->prepare("UPDATE takeoff_layers SET name = ? WHERE estimate_key = ? AND integration_key = ? AND deleted_at IS NULL AND takeoff_id IN (SELECT id FROM takeoffs WHERE project_id = ? AND deleted_at IS NULL)");
+        ? $pdo->prepare("UPDATE takeoff_layers SET name = ? WHERE project_id = ? AND estimate_key = ? AND integration_key = ? AND deleted_at IS NULL AND BINARY name <> BINARY ?")
+        : $pdo->prepare("UPDATE takeoff_layers SET name = ? WHERE estimate_key = ? AND integration_key = ? AND deleted_at IS NULL AND takeoff_id IN (SELECT id FROM takeoffs WHERE project_id = ? AND deleted_at IS NULL) AND BINARY name <> BINARY ?");
     foreach ($updates as $integrationKey => $name) {
         $updateLayer->execute($hasProjectId
-            ? [$name, $projectId, $estimateKey, $integrationKey]
-            : [$name, $estimateKey, $integrationKey, $projectId]);
+            ? [$name, $projectId, $estimateKey, $integrationKey, $name]
+            : [$name, $estimateKey, $integrationKey, $projectId, $name]);
     }
 }
 
@@ -1294,8 +1301,12 @@ try {
                 out_json(['status' => 'error', 'msg' => 'drawing_id is required'], 422);
             if ($estimateKey === '')
                 out_json(['status' => 'error', 'msg' => 'estimate_key is required'], 422);
-            takeoff_guard_drawing_access($pdo, $user, $drawingId, ProjectAccess::READ, i($_GET['project_id'] ?? $input['project_id'] ?? 0));
-            out_json(['status' => 'success', 'data' => state_payload($pdo, $drawingId, $estimateKey, $inheritLegacy)]);
+            $projectId = takeoff_guard_drawing_access($pdo, $user, $drawingId, ProjectAccess::READ, i($_GET['project_id'] ?? $input['project_id'] ?? 0));
+            $snapshot = state_payload($pdo, $drawingId, $estimateKey, $inheritLegacy);
+            $workspace = fetch_takeoff_layer_name_workspace($pdo, $projectId, $estimateKey);
+            $names = json_decode((string) ($workspace['state_json'] ?? '{}'), true);
+            $snapshot = apply_layer_name_updates_to_snapshot($snapshot, normalize_takeoff_layer_name_updates($names['takeoffLayerNames'] ?? []));
+            out_json(['status' => 'success', 'data' => $snapshot]);
 
         case 'revision':
             $drawingId = i($_GET['drawing_id'] ?? $input['drawing_id'] ?? 0);
@@ -1393,6 +1404,7 @@ try {
             }
             $pdo->beginTransaction();
             try {
+                lock_takeoff_layer_name_registry($pdo, $projectId, $estimateKey, []);
                 strip_deleted_layers_from_project_estimate_states($pdo, $projectId, $estimateKey, $deletedLayerIds);
                 $purged = purge_deleted_takeoff_layer_rows($pdo, $projectId, $estimateKey, $deletedLayerIds);
                 $pdo->commit();
@@ -1484,8 +1496,7 @@ try {
                 $markers = $snapshot['markers'];
                 $segments = $snapshot['segments'];
                 $summary = $snapshot['summary'];
-                $snapshot = apply_layer_name_updates_to_snapshot($snapshot, $canonicalLayerNames);
-                $snapshot = apply_layer_name_updates_to_snapshot($snapshot, $layerNameUpdates);
+                $snapshot = apply_layer_name_updates_to_snapshot($snapshot, $canonicalLayerNames ?? $layerNameUpdates);
                 $layers = $snapshot['layers'];
                 $stmt = $pdo->prepare(
                     "INSERT INTO takeoff_estimate_states (estimate_key, drawing_id, project_id, state_json, revision)
@@ -1645,6 +1656,7 @@ try {
                 // Estimating is the sole writer of estimate_items. The browser sends
                 // an estimate-scoped layer snapshot to its workspace owner, avoiding
                 // the former bug where Takeoff silently updated the project's first estimate.
+                apply_explicit_takeoff_layer_name_updates($pdo, $projectId, $estimateKey, $canonicalLayerNames ?? $layerNameUpdates);
                 $savedData = state_payload($pdo, $drawingId, $estimateKey);
                 $pdo->commit();
             } catch (TakeoffObjectConflict $conflict) {
@@ -1652,7 +1664,7 @@ try {
             } catch (Throwable $mirrorError) {
                 if ($pdo->inTransaction())
                     $pdo->rollBack();
-                if ($deletedLayerIds) {
+                if ($deletedLayerIds || !isset($incomingSnapshot)) {
                     throw $mirrorError;
                 }
                 error_log('Takeoff relational mirror failed: ' . $mirrorError->getMessage());
@@ -1661,6 +1673,9 @@ try {
                 // concurrent save on another page cannot be overwritten here.
                 $pdo->beginTransaction();
                 $canonicalLayerNames = lock_takeoff_layer_name_registry($pdo, $projectId, $estimateKey, $layerNameUpdates);
+                if ($canonicalLayerNames === null && $layerNameUpdates) {
+                    throw $mirrorError;
+                }
                 $retryState = $pdo->prepare("SELECT state_json, revision FROM takeoff_estimate_states WHERE estimate_key = ? AND drawing_id = ? LIMIT 1 FOR UPDATE");
                 $retryState->execute([$estimateKey, $drawingId]);
                 $latestRow = $retryState->fetch(PDO::FETCH_ASSOC) ?: [];
@@ -1669,7 +1684,6 @@ try {
                 $retrySnapshot = normalize_takeoff_snapshot_objects($retrySnapshot);
                 $retrySnapshot = recalculate_takeoff_snapshot_quantities($retrySnapshot);
                 $retrySnapshot = apply_layer_name_updates_to_snapshot($retrySnapshot, $canonicalLayerNames ?? []);
-                $retrySnapshot = apply_layer_name_updates_to_snapshot($retrySnapshot, $layerNameUpdates);
                 $retrySave = $pdo->prepare(
                     "INSERT INTO takeoff_estimate_states (estimate_key, drawing_id, project_id, state_json, revision) VALUES (?, ?, ?, ?, 1)
                      ON DUPLICATE KEY UPDATE project_id=VALUES(project_id), state_json=VALUES(state_json), revision=revision+1, updated_at=CURRENT_TIMESTAMP"
@@ -1678,12 +1692,6 @@ try {
                 $savedData = state_payload($pdo, $drawingId, $estimateKey);
                 $pdo->commit();
                 $saveWarning = 'Takeoff saved; relational mirror will retry on the next save.';
-            }
-            try {
-                apply_explicit_takeoff_layer_name_updates($pdo, $projectId, $estimateKey, $layerNameUpdates);
-            } catch (Throwable $projectionError) {
-                error_log('Takeoff layer name propagation failed: ' . $projectionError->getMessage());
-                $saveWarning ??= 'Takeoff saved; layer names could not be propagated to the relational mirror.';
             }
             $response = ['status' => 'success', 'data' => $savedData];
             if ($saveWarning !== null) {
