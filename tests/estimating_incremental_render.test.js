@@ -37,6 +37,7 @@ function tableFixture(groupSizes, search = '', insertionCost = 0, componentCount
     }
     const args = {
         estimatingTableRenderGeneration: 0,
+        estimatingTableEstimate: null,
         ESTIMATING_TABLE_CHUNK_SIZE: 60,
         ESTIMATING_TABLE_CHUNK_THRESHOLD: 120,
         performance: { now: () => time },
@@ -112,6 +113,7 @@ test('insertion cost reduces the next batch and stale batches stop without final
     for (const invalidate of [
         table => { table.args.estimatingTableRenderGeneration++; },
         table => { table.estimate.id = 'second'; },
+        table => { table.args.current = () => ({ ...table.estimate }); },
         table => { table.elements.estTableBody = {}; },
         table => { table.body.isConnected = false; }
     ]) {

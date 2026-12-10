@@ -48,6 +48,7 @@
     let estimatingTableDirty = false;
     const estimatingLoadingMessages = new Map();
     let estimatingTableRenderGeneration = 0;
+    let estimatingTableEstimate = null;
     let estimateSwitchGeneration = 0;
     let preparingEstimateSwitch = false;
     const ESTIMATING_TABLE_CHUNK_SIZE = 60;
@@ -761,9 +762,17 @@
         renderStatus();
     }
 
+    function refreshReplacedEstimatingTable() {
+        if (estimatingTableEstimate && estimatingTableEstimate !== current()
+            && !$('estMainTable')?.contains(activeEditingElement())) {
+            renderTable();
+        }
+    }
+
     function renderAfterAsyncSave() {
         if (activeEditingElement()) {
             renderLiveSummary();
+            refreshReplacedEstimatingTable();
             return;
         }
         render();
@@ -2718,9 +2727,11 @@
         if (!head || !body) return;
         const renderGeneration = ++estimatingTableRenderGeneration;
         const estimate = current();
+        estimatingTableEstimate = estimate;
         const estimateId = String(estimate.id);
         const isCurrent = () => renderGeneration === estimatingTableRenderGeneration
-            && String(current().id) === estimateId && body.isConnected && $('estTableBody') === body;
+            && current() === estimate && String(estimate.id) === estimateId
+            && body.isConnected && $('estTableBody') === body;
 
         const widths = getColumnWidths();
         const activeColumns = getOrderedActiveColumns();
@@ -5076,6 +5087,10 @@
             if (!isNaN(num)) {
                 event.target.value = num.toFixed(2);
             }
+        }
+        if (estimatingTableEstimate && estimatingTableEstimate !== current()) {
+            // Wait for the input commit and the next focus target before replacing rows.
+            setTimeout(refreshReplacedEstimatingTable, 0);
         }
     });
 
