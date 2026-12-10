@@ -38,6 +38,7 @@ jobs:
           node tests/cost_catalog_incremental_render.test.js
           node tests/cost_catalog_item_inspector_extraction.test.js
           node tests/estimating_incremental_render.test.js
+          node --test tests/estimating_switch_isolation.test.js
           node tests/estimating_modals_extraction.test.js
           node tests/project_overview_dialogs.test.js
           node tests/project_overview_notes_tasks.test.js
