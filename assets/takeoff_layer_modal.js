@@ -31,9 +31,19 @@
 
         let modal = null;
         let handlersBound = false;
-        let commitPromise = null;
+        let modalSession = 0;
+        let pendingCommit = null;
         let commitDisabledControls = [];
         let cancelDrawerResize = null;
+        const setCommitBusy = dependencies.setCommitBusy || setLayerModalCommitBusy;
+
+        function beginLayerModalSession() {
+            modalSession++;
+            if (pendingCommit) {
+                pendingCommit = null;
+                setCommitBusy(false);
+            }
+        }
 
         function setLayerModalCommitBusy(busy) {
             const target = modal || $('takeoffLayerModal');
@@ -111,10 +121,11 @@
             return modal;
         }
 
-        function commit() {
-            if (commitPromise) return commitPromise;
-            const setBusy = dependencies.setCommitBusy || setLayerModalCommitBusy;
-            setBusy(true);
+        function commit({ forceSubmit = false } = {}) {
+            if (pendingCommit) return pendingCommit.promise;
+            const commit = {};
+            pendingCommit = commit;
+            setCommitBusy(true);
             const operation = (async () => {
                 const editingLayerId = typeof dependencies.getEditingLayerId === 'function'
                     ? dependencies.getEditingLayerId()
@@ -124,7 +135,7 @@
                     const dirty = dependencies.isLayerModalNonAutoDirty || isLayerModalNonAutoDirty;
                     const close = dependencies.closeLayerModal || closeLayerModal;
                     flush();
-                    if (!dirty()) {
+                    if (!forceSubmit && !dirty()) {
                         close();
                         return true;
                     }
@@ -132,11 +143,13 @@
                 const submit = dependencies.submitLayerModal || submitLayerModal;
                 return typeof submit === 'function' ? await submit() : false;
             })();
-            commitPromise = operation.finally(() => {
-                setBusy(false);
-                commitPromise = null;
+            commit.promise = operation.finally(() => {
+                if (pendingCommit === commit) {
+                    pendingCommit = null;
+                    setCommitBusy(false);
+                }
             });
-            return commitPromise;
+            return commit.promise;
         }
 
     function ensureModalDom() {
@@ -399,7 +412,7 @@
             setLayerColor(event.target.value);
             scheduleLiveLayerModalSave({ immediate: true });
         });
-        $('layerCreateSubmit').addEventListener('click', submitLayerModal);
+        $('layerCreateSubmit').addEventListener('click', () => void commit({ forceSubmit: true }));
         ensureCatalogModal();
         return modal;
     }
@@ -535,8 +548,6 @@
         if (strokeCol) strokeCol.style.display = isPointCount ? 'none' : 'block';
     }
 
-    let layerModalLiveSaveTimer = null;
-    let layerModalPendingSave = false;
     let layerModalPopulating = false;
     let layerModalHistorySnapshotId = null;
     let layerModalActiveFormType = 'Count';
@@ -694,7 +705,7 @@
         }
     }
 
-    function applyLiveLayerModalEdits({ syncBackend = true } = {}) {
+    function applyLiveLayerModalEdits() {
         if (layerModalPopulating || !canWrite()) return false;
         const editingLayerId = takeoffState.editingLayerId;
         if (!editingLayerId) return false;
@@ -741,42 +752,19 @@
             }
         }
         window.dispatchEvent(new CustomEvent('takeoff:layer-visuals-updated', { detail: { projectId: String(window.ProjectState?.projectId || '') } }));
-        if (syncBackend) {
-            scheduleLiveLayerBackendSave(360);
-            layerModalPendingSave = false;
-        }
         return true;
     }
 
     function scheduleLiveLayerModalSave({ immediate = false, debounceMs = 220 } = {}) {
-        if (layerModalPopulating || !takeoffState.editingLayerId || !canWrite()) return;
-        layerModalPendingSave = true;
-        if (layerModalLiveSaveTimer) {
-            clearTimeout(layerModalLiveSaveTimer);
-            layerModalLiveSaveTimer = null;
+        if (applyLiveLayerModalEdits()) {
+            scheduleLiveLayerBackendSave(360 + (immediate ? 0 : debounceMs));
         }
-        if (immediate) {
-            applyLiveLayerModalEdits({ syncBackend: true });
-            return;
-        }
-        applyLiveLayerModalEdits({ syncBackend: false });
-        layerModalLiveSaveTimer = setTimeout(() => {
-            layerModalLiveSaveTimer = null;
-            applyLiveLayerModalEdits({ syncBackend: true });
-        }, debounceMs);
     }
 
     function flushActiveLayerModalSave() {
-        if (layerModalLiveSaveTimer) {
-            clearTimeout(layerModalLiveSaveTimer);
-            layerModalLiveSaveTimer = null;
-        }
-        if (!takeoffState.editingLayerId || !canWrite()) {
-            layerModalPendingSave = false;
-            return false;
-        }
-        if (!layerModalPendingSave) return false;
-        return applyLiveLayerModalEdits({ syncBackend: true });
+        if (!layerModalNeedsBackendSave || !canWrite()) return false;
+        scheduleLiveLayerBackendSave(360);
+        return true;
     }
 
     function openLayerModal(groupId = takeoffState.activeGroupId, layerId = null, triggerEl = null) {
@@ -789,6 +777,7 @@
             groupId = takeoffState.activeGroupId;
         }
         ensure();
+        beginLayerModalSession();
         layerModalPopulating = true;
         layerModalHistorySnapshotId = null;
         const layer = layerId ? findLayer(layerId) : null;
@@ -875,8 +864,10 @@
         setLayerDrawerVisible(true);
         layerModalNonAutoBaseline = getLayerModalNonAutoSnapshot();
         layerModalPopulating = false;
-        layerModalPendingSave = false;
-        setTimeout(() => $('layerNameInput')?.focus(), 50);
+        const session = modalSession;
+        setTimeout(() => {
+            if (session === modalSession) $('layerNameInput')?.focus();
+        }, 50);
     }
 
     function repositionLayerModal() {
@@ -922,6 +913,7 @@
     function closeLayerModal() {
         flushActiveLayerModalSave();
         flushLiveLayerBackendSave();
+        beginLayerModalSession();
         layerModalHistorySnapshotId = null;
         layerModalNonAutoBaseline = null;
         setLayerDrawerVisible(false);
@@ -978,26 +970,16 @@
         if (!requireWrite()) return false;
         const name = $('layerNameInput')?.value.replace(/\r?\n+/g, ' ').trim();
         if (!name) return closeLayerModal();
-        const submit = $('layerCreateSubmit');
-        if (submit?.dataset.saving === '1') return;
+        const session = modalSession;
         const editingLayerId = takeoffState.editingLayerId;
+        const ownsDrawer = () => session === modalSession && editingLayerId === takeoffState.editingLayerId;
         const editingLayer = editingLayerId ? findLayer(editingLayerId) : null;
         const previousLayerType = editingLayer?.type || 'Count';
         const nextFormType = $('layerTypeInput').value;
         const typeFamilyChanged = Boolean(editingLayer && needsTakeoffTypeChangeWarning(previousLayerType, nextFormType));
         if (typeFamilyChanged && needsTakeoffTypeChangeWarning(layerModalActiveFormType, nextFormType)) {
             const confirmed = await confirmTakeoffTypeChange({ layer: editingLayer, prevType: previousLayerType, nextType: nextFormType });
-            if (!confirmed) return false;
-        }
-        const drawerSaveBtn = $('layerDrawerSaveBtn');
-        if (drawerSaveBtn) {
-            drawerSaveBtn.disabled = true;
-            drawerSaveBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...';
-        }
-        if (submit) {
-            submit.dataset.saving = '1';
-            submit.disabled = true;
-            submit.textContent = 'Saving...';
+            if (!confirmed || !ownsDrawer()) return false;
         }
         try {
             pushTakeoffHistory(editingLayerId ? 'edit-layer' : 'create-layer');
@@ -1156,7 +1138,7 @@
                 throw new Error('Takeoff persistence is not available.');
             }
             await saved;
-            closeLayerModal();
+            if (ownsDrawer()) closeLayerModal();
             if (needsEstimatingSync) {
                 saveTakeoffState({
                     debounceEstimatingSync: !typeFamilyChanged && !catalogChanged,
@@ -1176,20 +1158,8 @@
             console.warn('Takeoff layer save failed', error);
             showPrepared('Unable to save Takeoff item changes. Please try again.');
             return false;
-        } finally {
-            const drawerSaveBtn = $('layerDrawerSaveBtn');
-            if (drawerSaveBtn) {
-                drawerSaveBtn.disabled = false;
-                drawerSaveBtn.innerHTML = '<i class="fas fa-xmark"></i> Close';
-            }
-            if (submit) {
-                submit.dataset.saving = '0';
-                submit.disabled = !$('layerNameInput')?.value.trim();
-                submit.textContent = editingLayerId ? 'Save' : 'Create';
-            }
         }
     }
-
 
         function getActiveFormType() {
             return layerModalActiveFormType;
@@ -1212,7 +1182,7 @@
             patchLayerQuantity: patchTakeoffLayerRowQuantityDom,
             patchAllQuantities: patchAllTakeoffLayerQuantityDom,
             refreshLayerRow: refreshTakeoffLayerRowDom,
-            flushAutoSave: flushActiveLayerModalSave, submit: submitLayerModal
+            flushAutoSave: flushActiveLayerModalSave, submit: () => commit({ forceSubmit: true })
         });
     }
 

@@ -2764,14 +2764,16 @@
     let emitProjectStateTimer = null;
     let pendingEmitUserDirty = false;
 
-    function emitProjectState(isUserDirty = false) {
+    function emitProjectState(isUserDirty = false, { preserveActiveLayer = false } = {}) {
         clearTimeout(emitProjectStateTimer);
         emitProjectStateTimer = null;
         const effectiveUserDirty = Boolean(isUserDirty || pendingEmitUserDirty);
         pendingEmitUserDirty = false;
         if (window.parent && window.parent !== window) {
             try {
-                window.parent.postMessage({ type: 'project-takeoff-state', payload: projectSnapshot(effectiveUserDirty) }, '*');
+                const payload = projectSnapshot(effectiveUserDirty);
+                if (preserveActiveLayer) payload.preserveActiveLayer = true;
+                window.parent.postMessage({ type: 'project-takeoff-state', payload }, '*');
             } catch (e) {}
         }
     }
@@ -4234,13 +4236,13 @@
             </table></div>`;
     }
 
-    function renderAll() {
+    function renderAll(options) {
         renderCatalog();
         renderAssemblies();
         renderLayers();
         renderProperties();
         renderSummary();
-        emitProjectState();
+        emitProjectState(false, options);
     }
 
     function normalizePointsJson(rawPoints) {
@@ -4449,7 +4451,7 @@
         });
         takeoffAppliedServerRevision = incomingRevision;
         renderNodes();
-        renderAll();
+        renderAll({ preserveActiveLayer: options.remoteSync === true });
         try {
             window.parent?.postMessage({
                 type: 'takeoff-editor-state-loaded',
@@ -5048,6 +5050,22 @@
     };
 
     window.syncTakeoffInteractionScale = syncTakeoffHandleScale;
+
+    window.projectTakeoffGetLayerContext = function (layerId, restore = false) {
+        const requestedId = String(layerId || '');
+        const layer = state.layers.find(row => requestedId && layerTrackingKeys(row).includes(requestedId));
+        let active = state.layers.find(row => row.client_uid === state.selectedLayerUid);
+        if (restore && layer && (!active || active === layer)) {
+            activateLayerForInsert(layer.client_uid, { fast: true, skipEmit: true });
+            active = layer;
+        }
+        return {
+            activeLayerId: active?.client_uid || null,
+            requestedLayerExists: Boolean(layer),
+            requestedLayerActive: Boolean(layer && layer === active),
+            tool: state.tool
+        };
+    };
 
     window.projectTakeoffActivateLayer = function (payload, options = {}) {
         if (!payload?.id) return null;

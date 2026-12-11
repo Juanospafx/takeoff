@@ -7696,10 +7696,12 @@
             }
         });
         applyAggregatedCanvasQuantities();
-        if (snapshot.activeLayerId && findLayer(snapshot.activeLayerId)) {
-            takeoffState.activeLayerId = snapshot.activeLayerId;
-        } else if (snapshot.activeLayerId === null || snapshot.activeLayerId === '') {
-            takeoffState.activeLayerId = null;
+        if (!snapshot.preserveActiveLayer) {
+            if (snapshot.activeLayerId && findLayer(snapshot.activeLayerId)) {
+                takeoffState.activeLayerId = snapshot.activeLayerId;
+            } else if (snapshot.activeLayerId === null || snapshot.activeLayerId === '') {
+                takeoffState.activeLayerId = null;
+            }
         }
         if (!options.suppressEstimatingSync) {
             saveTakeoffState({
@@ -9412,15 +9414,29 @@
             if (event.data?.type === 'takeoff-editor-state-loaded') {
                 if (event.source !== takeoffWindow()) return;
                 const loadedEstKey = String(event.data?.payload?.estimateKey || activeEstimateId() || '').trim();
+                if (event.data?.payload?.remoteSync === true && (loadedEstKey !== activeEstimateId()
+                    || Number(event.data.payload.drawingId) !== Number(activeDrawingDoc()?.id))) return;
                 const pendingDel = loadedEstKey ? pendingDeletedTakeoffLayersByEstimate.get(loadedEstKey) : null;
                 if (pendingDel && pendingDel.size > 0) {
                     callEditor('projectTakeoffDeleteLayers', [...pendingDel], { force: true });
                 }
                 if (event.data?.payload?.remoteSync !== true) {
                     syncAllLayersToCanvas({ suppressEstimatingSync: true });
+                    const active = findLayer(takeoffState.activeLayerId);
+                    if (active) applyLayerToCanvas(active, { skipLayerSync: true });
+                } else if (takeoffState.activeLayerId) {
+                    const current = callEditor('projectTakeoffGetLayerContext', takeoffState.activeLayerId);
+                    if (current && !current.requestedLayerActive) {
+                        if (current.activeLayerId && findLayer(current.activeLayerId)) {
+                            selectTakeoffContext(current.activeLayerId);
+                        } else if (current.requestedLayerExists) {
+                            callEditor('projectTakeoffGetLayerContext', takeoffState.activeLayerId, true);
+                        } else {
+                            setSelectedObjects([], null);
+                            if (String(current.tool).startsWith('takeoff_')) callEditor('projectTakeoffClearActiveLayer');
+                        }
+                    }
                 }
-                const active = findLayer(takeoffState.activeLayerId);
-                if (active) applyLayerToCanvas(active, { skipLayerSync: true });
                 return;
             }
             if (event.data?.type === 'takeoff-page-rendered') {

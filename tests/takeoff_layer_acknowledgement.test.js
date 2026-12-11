@@ -110,3 +110,75 @@ test('Project Save rejects the previous name and keeps the layer pending despite
     assert.match(outcome.error?.message || '', /does not contain the submitted Takeoff layer changes/);
     assert.deepEqual(outcome.pendingIds, ['fixture-layer']);
 });
+
+
+test('saving B after a delayed, confirmed rename of A preserves both names', async () => {
+    let current = {
+        revision: 1,
+        layers: ['A', 'B'].map(id => ({ client_uid: id, integration_key: id, name: 'Old ' + id, type: 'count' })),
+        markers: [{ client_uid: 'marker-A', layer_client_uid: 'A', page_number: 1, x: 10, y: 20, quantity: 1 }],
+        segments: [], summary: []
+    };
+    const requests = [];
+    const noop = () => {};
+    const context = {
+        window: { addEventListener: noop, location: { search: '' }, CatalogMetadata: { clone: structuredClone },
+            TakeoffCollaborationReconciler: require('../assets/takeoff_collaboration_reconciler.js'),
+            __projectTakeoffEstimateKey: 'estimate' },
+        document: { addEventListener: noop, readyState: 'loading', querySelectorAll: () => [] },
+        URLSearchParams, fileId: 2, pageNum: 1,
+        requestFixture(action, body) {
+            if (action === 'bootstrap') return Promise.resolve({ status: 'success' });
+            if (action === 'state') return Promise.resolve({ status: 'success', data: current });
+            assert.equal(action, 'save_state');
+            return new Promise(resolve => requests.push({ body: structuredClone(body), resolve }));
+        }
+    };
+    const end = editor.lastIndexOf('})();');
+    vm.runInNewContext(editor.slice(0, end) + `
+        clearNodes = renderNodes = renderAll = renderSummary = renderProperties = markDirty
+            = postTakeoffSaveStatus = flushPendingProjectStateEmit = () => {};
+        calculateTakeoffSummary = () => [];
+        request = requestFixture;
+        globalThis.testRuntime = {
+            loadTakeoff, buildSaveTakeoffPayload, performSaveTakeoff,
+            select(id) { state.selectedLayerUid = id; },
+            active() { return state.selectedLayerUid; }
+        };
+    ` + editor.slice(end), context);
+    const runtime = context.testRuntime;
+    const rename = (id, name) => context.window.projectTakeoffUpdateLayerObjects(id, { name, metadataOnly: true });
+    const storedNames = () => current.layers.map(layer => layer.name);
+    const acknowledge = index => {
+        const { body, resolve } = requests[index];
+        const result = spawnSync('php', ['-r', php], {
+            cwd: root, input: JSON.stringify({ body, current, stale: false }), encoding: 'utf8'
+        });
+        assert.ifError(result.error);
+        assert.equal(result.status, 0, result.stderr || result.stdout);
+        const response = JSON.parse(result.stdout);
+        current = response.data;
+        resolve(response);
+    };
+
+    await runtime.loadTakeoff();
+    runtime.select('A');
+    assert.equal(rename('A', 'New A'), true);
+    const savingA = runtime.performSaveTakeoff(true, true);
+    assert.deepEqual(requests[0].body.layer_name_updates, [{ integration_key: 'A', name: 'New A' }]);
+    runtime.select('B');
+    assert.equal(rename('B', 'New B'), true);
+    acknowledge(0);
+    assert.equal((await savingA).dirtyRemaining, true);
+    assert.deepEqual(storedNames(), ['New A', 'Old B']);
+    assert.equal(runtime.active(), 'B');
+
+    const savingB = runtime.performSaveTakeoff(true, true);
+    assert.deepEqual(requests[1].body.layer_name_updates, [{ integration_key: 'B', name: 'New B' }]);
+    acknowledge(1);
+    const receipt = await savingB;
+    assert.equal(receipt.revision, 3);
+    assert.equal(receipt.dirtyRemaining, false);
+    assert.deepEqual(storedNames(), ['New A', 'New B']);
+    assert.deepEqual(current.markers.map(marker => marker.client_uid), ['marker-A']);
+});
