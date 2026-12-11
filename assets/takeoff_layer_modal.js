@@ -33,6 +33,7 @@
         let handlersBound = false;
         let commitPromise = null;
         let commitDisabledControls = [];
+        let cancelDrawerResize = null;
 
         function setLayerModalCommitBusy(busy) {
             const target = modal || $('takeoffLayerModal');
@@ -871,18 +872,7 @@
             triggerEl.classList.add('is-active');
         }
 
-        const modal = $('takeoffLayerModal');
-        const workspace = $('takeoffWorkspace');
-        if (modal) {
-            const wasDrawerOpen = Boolean(!modal.hidden && workspace?.classList.contains('has-layer-drawer'));
-            modal.hidden = false;
-            void modal.offsetWidth;
-            workspace?.classList.add('has-layer-drawer');
-            if (!wasDrawerOpen) {
-                notifyEditorVisible();
-                setTimeout(() => notifyEditorVisible(), 260);
-            }
-        }
+        setLayerDrawerVisible(true);
         layerModalNonAutoBaseline = getLayerModalNonAutoSnapshot();
         layerModalPopulating = false;
         layerModalPendingSave = false;
@@ -890,7 +880,43 @@
     }
 
     function repositionLayerModal() {
-        notifyEditorVisible();
+        if (!cancelDrawerResize) notifyEditorVisible();
+    }
+
+    function setLayerDrawerVisible(open) {
+        const drawer = $('takeoffLayerModal');
+        const workspace = $('takeoffWorkspace');
+        if (!drawer) return;
+        if (!workspace) {
+            if (drawer.hidden === open) {
+                drawer.hidden = !open;
+                notifyEditorVisible();
+            }
+            return;
+        }
+        if (open) drawer.hidden = false;
+        if (workspace.classList.contains('has-layer-drawer') === open) return;
+
+        cancelDrawerResize?.();
+        const finish = () => {
+            if (cancelDrawerResize !== cancel) return;
+            cancel();
+            if (!open) drawer.hidden = true;
+            notifyEditorVisible();
+        };
+        const onTransitionEnd = event => {
+            if (event.target === workspace && event.propertyName === 'grid-template-columns') finish();
+        };
+        // A transition may be disabled during resize or absent in some layouts.
+        const timer = setTimeout(finish, 260);
+        const cancel = () => {
+            clearTimeout(timer);
+            workspace.removeEventListener('transitionend', onTransitionEnd);
+            cancelDrawerResize = null;
+        };
+        cancelDrawerResize = cancel;
+        workspace.addEventListener('transitionend', onTransitionEnd);
+        workspace.classList.toggle('has-layer-drawer', open);
     }
 
     function closeLayerModal() {
@@ -898,18 +924,7 @@
         flushLiveLayerBackendSave();
         layerModalHistorySnapshotId = null;
         layerModalNonAutoBaseline = null;
-        const modal = $('takeoffLayerModal');
-        const workspace = $('takeoffWorkspace');
-        if (modal) {
-            workspace?.classList.remove('has-layer-drawer');
-            notifyEditorVisible();
-            setTimeout(() => {
-                if (!workspace?.classList.contains('has-layer-drawer')) {
-                    modal.hidden = true;
-                }
-                notifyEditorVisible();
-            }, 260);
-        }
+        setLayerDrawerVisible(false);
         document.querySelectorAll('[data-layer-menu]').forEach(b => {
             b.setAttribute('aria-expanded', 'false');
             b.classList.remove('is-active');

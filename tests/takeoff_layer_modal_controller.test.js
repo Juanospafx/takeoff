@@ -2,10 +2,63 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const modulePath = path.resolve(__dirname, '../assets/takeoff_layer_modal.js');
 const dashboardPath = path.resolve(__dirname, '../pages/project_dashboard.php');
 const projectTakeoffPath = path.resolve(__dirname, '../assets/project_takeoff.js');
+
+test('closing Item details notifies the editor once after the grid resize', () => {
+    const workspace = new EventTarget();
+    const classes = new Set(['has-layer-drawer']);
+    workspace.classList = {
+        contains: name => classes.has(name),
+        toggle: (name, enabled) => enabled ? classes.add(name) : classes.delete(name),
+        remove: name => classes.delete(name)
+    };
+    const modal = { hidden: false };
+    const timers = new Map();
+    let nextTimer = 0;
+    let resized = 0;
+    const env = {
+        document: { querySelectorAll: () => [] },
+        setTimeout: callback => { timers.set(++nextTimer, callback); return nextTimer; },
+        clearTimeout: timer => { timers.delete(timer); },
+        module: { exports: {} }
+    };
+    vm.runInNewContext(fs.readFileSync(modulePath, 'utf8'), env);
+    const controller = env.module.exports.create({
+        getElement: id => ({ takeoffWorkspace: workspace, takeoffLayerModal: modal }[id]),
+        takeoffState: {},
+        notifyEditorVisible() { resized++; }
+    });
+    controller.close();
+    assert.equal(classes.has('has-layer-drawer'), false);
+    assert.equal(modal.hidden, false);
+    controller.reposition();
+    controller.reposition();
+    assert.equal(resized, 0);
+    const opacityEnd = new Event('transitionend');
+    Object.defineProperty(opacityEnd, 'propertyName', { value: 'opacity' });
+    workspace.dispatchEvent(opacityEnd);
+    assert.equal(resized, 0);
+    const end = new Event('transitionend');
+    Object.defineProperty(end, 'propertyName', { value: 'grid-template-columns' });
+    workspace.dispatchEvent(end);
+    assert.equal(modal.hidden, true);
+    assert.equal(resized, 1);
+    assert.equal(timers.size, 0);
+    workspace.dispatchEvent(end);
+    assert.equal(resized, 1);
+
+    classes.add('has-layer-drawer');
+    modal.hidden = false;
+    controller.close();
+    [...timers.values()][0]();
+    assert.equal(modal.hidden, true);
+    assert.equal(resized, 2);
+    assert.equal(timers.size, 0);
+});
 
 function loadFactory() {
     assert.ok(fs.existsSync(modulePath), 'assets/takeoff_layer_modal.js must exist');

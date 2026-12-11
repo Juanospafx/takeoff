@@ -3233,16 +3233,22 @@
         const tree = $('takeoffItemsTree');
         if (!tree) return false;
         const estimateId = activeEstimateId();
+        const layersById = new Map();
+        let expectedLayerCount = 0;
+        for (const layer of allLayers()) {
+            const id = String(layer.id);
+            if (!layersById.has(id)) layersById.set(id, layer);
+            if (layerBelongsToEstimate(layer, estimateId)) expectedLayerCount++;
+        }
         const activeLabel = $('takeoffActiveLayerLabel');
-        const activeLayer = findLayer(takeoffState.activeLayerId);
+        const activeLayer = layersById.get(String(takeoffState.activeLayerId ?? ''));
         if (activeLabel) activeLabel.textContent = activeLayer ? activeLayer.name : 'None';
 
         const selectedGroups = new Set((selectionState.selectedGroupIds || []).map(String));
         const selectedLayers = new Set((selectionState.selectedLayerIds || []).map(String));
         const activeIdStr = String(takeoffState.activeLayerId || '');
         const rows = tree.querySelectorAll('[data-layer-row]');
-        const expectedVisibleLayers = allLayers().filter(layer => layerBelongsToEstimate(layer, estimateId));
-        if (!String(takeoffState.query || '').trim() && rows.length !== expectedVisibleLayers.length) {
+        if (!String(takeoffState.query || '').trim() && rows.length !== expectedLayerCount) {
             return false;
         }
 
@@ -3258,7 +3264,7 @@
 
         rows.forEach(row => {
             const lid = String(row.dataset.layerRow || '');
-            const layer = findLayer(lid);
+            const layer = layersById.get(lid);
             const gid = String(layer?.groupId || '');
             const isLocked = row.classList.contains('is-locked-item') || Boolean(layer?.locked);
             const groupSelected = selectedGroups.has(gid);
