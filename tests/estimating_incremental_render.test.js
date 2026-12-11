@@ -8,17 +8,24 @@ const root = path.resolve(__dirname, '..');
 const source = fs.readFileSync(path.join(root, 'assets/project_estimating.js'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'assets/design_system.css'), 'utf8');
 
-function tableFixture(groupSizes, search = '', insertionCost = 0, componentCount = 0) {
+function tableFixture(groupSizes, search = '', insertionCost = 0, componentCount = 0, searchCost = 1) {
+    let searched = 0;
+    let time = 0;
     const groups = groupSizes.map((size, group) => ({
         id: group, name: `Group ${group}`, expanded: true,
-        items: Array.from({ length: size }, (_, index) => ({ id: `${group}-${index}` }))
+        items: Array.from({ length: size }, (_, index) => ({
+            id: `${group}-${index}`,
+            get name() {
+                searched++;
+                time += searchCost;
+                return index === size - 1 ? 'Rare match' : 'Conduit';
+            }
+        }))
     }));
     const frames = [];
     const rendered = [];
     const batches = [];
     let finished = 0;
-    let searched = 0;
-    let time = 0;
     const body = {
         isConnected: true,
         html: '',
@@ -54,14 +61,14 @@ function tableFixture(groupSizes, search = '', insertionCost = 0, componentCount
         isAssemblyItem: item => item === assembly,
         getItemChildren: item => item.children || [],
         findDirectAssemblyChild: (_, child) => child,
-        itemMatchesQuery() { searched++; time++; return false; },
         renderItemRow(item) { rendered.push(item.id); return `<tr data-id="${item.id}"></tr>`; },
         finalizeEstimatingTableRender() { finished++; },
         syncEstimatingSubheadInfo() {},
         attachTableResizeAndDragOnce() {}
     };
     const code = source.slice(source.indexOf('function renderEstimatingRows'), source.indexOf('function closeEstimatingSubheadMovePopover'));
-    vm.runInNewContext(code + '\nrenderTable()', args);
+    const searchCode = source.slice(source.indexOf('function itemMatchesQuery'), source.indexOf('function findDirectAssemblyChild'));
+    vm.runInNewContext(code + '\n' + searchCode + '\nrenderTable()', args);
     return { body, frames, rendered, batches, estimate, elements, args, finished: () => finished, searched: () => searched };
 }
 
@@ -96,6 +103,22 @@ test('candidates rejected by search still yield to the frame clock', () => {
     assert.equal(table.searched(), 300);
     assert.deepEqual(table.rendered, []);
     assert.equal(table.finished(), 1);
+});
+
+test('sparse search uses idle frame budget while preserving the last match', () => {
+    const table = tableFixture([600], 'rare match', 0, 0, 0.02);
+    assert.ok(table.searched() < 600, 'the search should yield before scanning the whole estimate');
+    let scheduledFrames = 0;
+    while (table.frames.length && scheduledFrames < 20) {
+        const before = table.args.performance.now();
+        table.frames.shift()();
+        scheduledFrames++;
+        assert.ok(table.args.performance.now() - before <= 8.03, 'cheap scans must still respect the frame budget');
+    }
+    assert.equal(table.searched(), 600);
+    assert.deepEqual(table.rendered, ['0-599']);
+    assert.equal(table.finished(), 1);
+    assert.ok(scheduledFrames <= 8, `600 cheap comparisons needed ${scheduledFrames} scheduled frames`);
 });
 
 test('an expanded assembly keeps its components ordered and renders them in batches', () => {

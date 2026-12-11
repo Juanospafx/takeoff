@@ -2692,12 +2692,10 @@
             const startedAt = performance.now();
             const rows = [];
             let done = false;
-            let count = 0;
-            while (count < batchLimit) {
+            while (rows.length < batchLimit) {
                 const next = candidates.next();
                 done = next.done;
                 if (done) break;
-                count++;
                 if (next.value) rows.push(next.value);
                 if (performance.now() - startedAt >= 8) break;
             }
@@ -2714,8 +2712,10 @@
                 return;
             }
             // Include HTML parsing and insertion in the next frame's row budget.
-            const elapsed = Math.max(1, performance.now() - startedAt);
-            batchLimit = Math.max(1, Math.min(ESTIMATING_TABLE_CHUNK_SIZE, count + 8, Math.floor(count * 12 / elapsed)));
+            if (rows.length) {
+                const elapsed = Math.max(1, performance.now() - startedAt);
+                batchLimit = Math.max(1, Math.min(ESTIMATING_TABLE_CHUNK_SIZE, rows.length + 8, Math.floor(rows.length * 12 / elapsed)));
+            }
             requestAnimationFrame(appendChunk);
         };
         appendChunk();
