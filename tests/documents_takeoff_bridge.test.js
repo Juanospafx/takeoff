@@ -20,7 +20,7 @@ test('bridge is project-scoped, idempotent and reuses the physical PDF', () => {
     assert.match(api, /FROM files WHERE project_id=\?'[\s\S]*takeoff_active_clause\(\$fileColumns\)[\s\S]*AND \(filepath=\? OR filepath=\?\)/);
     assert.match(api, /if \(!\$file\)[\s\S]*INSERT INTO files/);
     assert.match(api, /JSON_UNESCAPED_SLASHES/);
-    assert.match(page, /project_overview\.js\?v=project-documents-persistence-20260811-6/);
+    assert.match(page, /project_overview\.js\?v=<\?=\s*filemtime\(__DIR__\s*\.\s*'\/\.\.\/assets\/project_overview\.js'\)\s*\?>/);
 });
 
 test('session PDFs are uploaded persistently before opening Takeoff', () => {
