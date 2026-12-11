@@ -49,6 +49,8 @@
     const deletedTakeoffLayers = new Set();
     const pendingLayerNameUpdates = new Map();
     const takeoffObjectBaseVersions = new Map();
+    const takeoffLayerBaselines = new Map();
+    const takeoffRemoteHistoryAdditions = new Map();
     const dirtyTakeoffObjectGenerations = new Map();
     let takeoffDirtyGeneration = 0;
     let hasPendingManualCanvasCheckpoint = false;
@@ -58,10 +60,12 @@
     let linearShiftPressed = false;
     let takeoffKnownServerRevision = 0;
     let takeoffAppliedServerRevision = 0;
+    let takeoffInheritsLegacy = false;
     let takeoffRemoteSyncInFlight = false;
     let takeoffRemotePollTimer = null;
     let takeoffSaveQueue = Promise.resolve();
-    const activeLinearVertexDrags = new Set();
+    const activeVertexDrags = new Set();
+    const areaPolygonValidity = new WeakMap();
     let deferredTakeoffSnapshot = null;
 
     function layerTrackingKeys(layer) {
@@ -89,7 +93,7 @@
             const id = String(ref?.client_uid || '');
             if (!id) return;
             if (!takeoffObjectBaseVersions.has(id)) {
-                takeoffObjectBaseVersions.set(id, ref?._serverUpdatedAt ?? ref?.updated_at ?? ref?.updatedAt ?? null);
+                takeoffObjectBaseVersions.set(id, ref?._serverUpdatedAt ?? null);
             }
             const record = { id, type: target?.type || (state.markers.includes(ref) ? 'marker' : 'segment'),
                 layerId: String(ref?.layer_client_uid || ''), page: Number(ref?.page_number || pageNum || 1) };
@@ -304,26 +308,64 @@
 
     const MAX_TAKEOFF_HISTORY = 10;
 
-    function snapshot() {
-        state.undo.push(JSON.stringify({
+    function takeoffHistorySnapshot() {
+        return JSON.stringify({
+            revision: takeoffAppliedServerRevision,
             layers: state.layers,
             markers: state.markers.map(stripNodes),
             segments: state.segments.map(stripNodes),
-        }));
+        });
+    }
+
+    function snapshot() {
+        state.undo.push(takeoffHistorySnapshot());
         if (state.undo.length > MAX_TAKEOFF_HISTORY) state.undo.shift();
         state.redo = [];
     }
 
     function restore(raw) {
+        const previousLayers = state.layers;
+        const previousObjects = new Map([
+            ...state.markers.map(ref => [String(ref.client_uid), { type: 'marker', ref }]),
+            ...state.segments.map(ref => [String(ref.client_uid), { type: 'segment', ref }])
+        ]);
         clearNodes();
         const data = JSON.parse(raw);
+        for (const kind of ['layers', 'markers', 'segments']) {
+            const restored = new Map((data[kind] || []).map(row => [String(row.client_uid), row]));
+            state[kind].forEach(row => {
+                const id = String(row.client_uid);
+                if ((takeoffRemoteHistoryAdditions.get(`${kind}:${id}`) || 0) > (data.revision || 0)) {
+                    restored.set(id, kind === 'layers' ? row : stripNodes(row));
+                }
+            });
+            data[kind] = [...restored.values()];
+        }
         state.layers = data.layers || [];
         state.markers = data.markers || [];
         state.segments = data.segments || [];
+        const restoredObjects = [...state.markers, ...state.segments];
+        previousLayers.forEach(layer => {
+            if (!state.layers.some(restored => restored.client_uid === layer.client_uid)) trackDeletedLayer(layer);
+        });
+        state.layers.forEach(untrackDeletedLayer);
+        restoredObjects.forEach(ref => {
+            const id = String(ref.client_uid);
+            const previous = previousObjects.get(id)?.ref;
+            previousObjects.delete(id);
+            if (previous && JSON.stringify(stripNodes(previous)) === JSON.stringify(ref)) return;
+            deletedTakeoffObjects.delete(id);
+            trackTakeoffObjects([ref]);
+        });
+        trackTakeoffObjects([...previousObjects.values()], true);
         renderNodes();
         renderAll();
         state.dirty = true;
         hasPendingManualCanvasCheckpoint = true;
+        const restoredPage = Number(pageNum || 1);
+        dirtyTakeoffPages.add(restoredPage);
+        dirtyTakeoffPageGenerations.set(restoredPage, ++takeoffDirtyGeneration);
+        postTakeoffSaveStatus('pending');
         emitProjectState(true);
         scheduleTakeoffAutosave();
     }
@@ -495,13 +537,10 @@
     }
 
     function calculateAreaQuantity(segment) {
-        const points = segment.points_json || [];
-        if (points.length < 3) {
-            segment.measured_area = 0;
-            segment.total_area = 0;
-            segment.total_length = 0;
-            segment.unit = segment.unit || 'sq ft';
-            return 0;
+        const points = segment.points_json;
+        if (!points || !hasSimpleAreaPolygon(points)) {
+            // Historical invalid contours retain their persisted quantity until repaired.
+            return num(segment.total_area ?? segment.total_length ?? num(segment.measured_area) * num(segment.multiplier || 1));
         }
         let pxArea = 0;
         points.forEach((point, index) => {
@@ -529,20 +568,15 @@
 
     function getPlanScale(pageNumber = null) {
         const targetPage = pageNumber !== null && pageNumber !== undefined ? pageNumber : (typeof pageNum !== 'undefined' ? pageNum : null);
-        if (targetPage !== null && window.sheetScales) {
-            const sc = window.sheetScales[targetPage] ?? window.sheetScales[Number(targetPage)] ?? window.sheetScales[String(targetPage)];
-            if (Number(sc) > 0) return Number(sc);
+        if (window.sheetScales) {
+            const scale = Number(window.sheetScales[targetPage]);
+            return Number.isFinite(scale) && scale > 0 ? scale : 0;
         }
         if (typeof window.pixelsPerFoot !== 'undefined' && Number(window.pixelsPerFoot) > 0) {
             return Number(window.pixelsPerFoot);
         }
         if (typeof pixelsPerFoot !== 'undefined' && Number(pixelsPerFoot) > 0) {
             return Number(pixelsPerFoot);
-        }
-        if (window.sheetScales) {
-            for (const k in window.sheetScales) {
-                if (Number(window.sheetScales[k]) > 0) return Number(window.sheetScales[k]);
-            }
         }
         return 0;
     }
@@ -1258,19 +1292,18 @@
         konvaLayer.batchDraw();
     }
 
-    function refreshSegment(segment, draggingHandleIndex = -1) {
+    function refreshSegment(segment) {
         if (!segment.node) return;
         const isArea = String(segment.takeoff_type || segment.type || '').toLowerCase() === 'area';
         segment.node.points((segment.points_json || []).flatMap(p => [p.x, p.y]));
-        if (isArea) calculateAreaQuantity(segment);
-        else calculateLinearLength(segment);
+        const quantity = isArea ? calculateAreaQuantity(segment) : calculateLinearLength(segment);
         const points = segment.points_json || [];
         const mid = points.length >= 2
             ? { x: (points[0].x + points[points.length - 1].x) / 2, y: (points[0].y + points[points.length - 1].y) / 2 }
             : (points[0] || { x: 0, y: 0 });
         segment.labelNode.position({ x: mid.x + 8, y: mid.y - 18 });
         const segSubtype = normalizeLinearSubtype(segment.takeoff_subtype || segment.takeoff_type || segment.type);
-        let segLabelText = isArea ? formatAreaLabel(segment.total_area) : formatFeetLabel(segment.total_length);
+        let segLabelText = isArea ? formatAreaLabel(quantity) : formatFeetLabel(segment.total_length);
         if (!isArea && segSubtype === 'linear_avg_with_drop') {
             segLabelText = `${Math.round(num(segment.horizontal_length || 0))} ft`;
         } else if (!isArea && segSubtype === 'count_by_distance') {
@@ -1278,7 +1311,7 @@
         }
         segment.labelNode.text(segLabelText);
         (segment.handles || []).forEach((handle, index) => {
-            if (index !== draggingHandleIndex && segment.points_json[index]) {
+            if (segment.points_json[index]) {
                 handle.position(segment.points_json[index]);
             }
         });
@@ -1521,7 +1554,7 @@
         if (segment.node) segment.node.destroy();
         if (segment.labelNode) segment.labelNode.destroy();
         (segment.handles || []).forEach(handle => {
-            finishLinearVertexDrag(handle);
+            finishVertexDrag(handle);
             handle.destroy();
         });
         delete segment.node;
@@ -1529,14 +1562,57 @@
         delete segment.handles;
     }
 
+    function isSimpleAreaPolygon(points) {
+        const count = points.length;
+        if (count < 3 || points.some(point => !Number.isFinite(point.x) || !Number.isFinite(point.y))) return false;
+        const turn = (a, b, c) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        const between = (a, b, p) =>
+            p.x >= Math.min(a.x, b.x) && p.x <= Math.max(a.x, b.x)
+            && p.y >= Math.min(a.y, b.y) && p.y <= Math.max(a.y, b.y);
+        for (let i = 0; i < count; i++) {
+            const a = points[i];
+            const b = points[(i + 1) % count];
+            const c = points[(i + 2) % count];
+            if (a.x === b.x && a.y === b.y) return false;
+            // Collinear adjacent edges may continue in the same direction, but may not double back.
+            if (turn(a, b, c) === 0 && (a.x - b.x) * (c.x - b.x) + (a.y - b.y) * (c.y - b.y) > 0) return false;
+            for (let j = i + 2; j < count; j++) {
+                if (i === 0 && j === count - 1) continue;
+                const p = points[j];
+                const q = points[(j + 1) % count];
+                const ap = turn(a, b, p);
+                const aq = turn(a, b, q);
+                const pa = turn(p, q, a);
+                const pb = turn(p, q, b);
+                if ((ap > 0 && aq < 0 || ap < 0 && aq > 0) && (pa > 0 && pb < 0 || pa < 0 && pb > 0)
+                    || ap === 0 && between(a, b, p) || aq === 0 && between(a, b, q)
+                    || pa === 0 && between(p, q, a) || pb === 0 && between(p, q, b)) return false;
+            }
+        }
+        return true;
+    }
+
+    function hasSimpleAreaPolygon(points) {
+        if (!areaPolygonValidity.has(points)) areaPolygonValidity.set(points, isSimpleAreaPolygon(points));
+        return areaPolygonValidity.get(points);
+    }
+
+    function validateAreaPolygon(points) {
+        if (hasSimpleAreaPolygon(points)) return true;
+        showToast('An area needs at least three vertices and edges that do not cross or overlap.', 'warning');
+        return false;
+    }
+
     function insertSegmentVertex(segment, point) {
         const points = segment.points_json || [];
         if (points.length < 2 || isElementLocked(segment)) return false;
+        const isArea = String(segment.takeoff_type || segment.type || '').toLowerCase() === 'area';
         let insertAt = 1;
         let nearest = Infinity;
-        for (let index = 0; index < points.length - 1; index += 1) {
+        const edgeCount = isArea ? points.length : points.length - 1;
+        for (let index = 0; index < edgeCount; index += 1) {
             const start = points[index];
-            const end = points[index + 1];
+            const end = points[(index + 1) % points.length];
             const dx = end.x - start.x;
             const dy = end.y - start.y;
             const lengthSquared = dx * dx + dy * dy;
@@ -1549,8 +1625,12 @@
                 insertAt = index + 1;
             }
         }
+        const vertex = { x: point.x, y: point.y };
+        const proposed = isArea ? [...points.slice(0, insertAt), vertex, ...points.slice(insertAt)] : null;
+        if (proposed && !validateAreaPolygon(proposed)) return false;
         snapshot();
-        segment.points_json.splice(insertAt, 0, { x: point.x, y: point.y });
+        if (proposed) segment.points_json = proposed;
+        else points.splice(insertAt, 0, vertex);
         segment.updatedAt = timestamp();
         segment.updated_at = segment.updatedAt;
         destroySegmentNodes(segment);
@@ -1627,30 +1707,37 @@
             handle.on('dragstart', (e) => {
                 e.cancelBubble = true;
                 handle.moveToTop();
-                snapshot();
-                if (!isArea) activeLinearVertexDrags.add(handle);
+                if (!isArea) snapshot();
+                activeVertexDrags.add(handle);
             });
             handle.on('dragmove', (e) => {
                 e.cancelBubble = true;
                 const position = handle.position();
-                if (!isArea) {
-                    // Only the canvas preview moves. Autosave reads the last committed geometry.
-                    line.points(segment.points_json.flatMap((point, vertexIndex) =>
-                        vertexIndex === index ? [position.x, position.y] : [point.x, point.y]));
-                    konvaLayer.batchDraw();
-                    return;
-                }
-                segment.points_json[index] = { x: position.x, y: position.y };
-                refreshSegment(segment, index);
-                renderProperties();
-                emitProjectState();
+                // Only the canvas preview moves. Autosave reads the last committed geometry.
+                line.points(segment.points_json.flatMap((point, vertexIndex) =>
+                    vertexIndex === index ? [position.x, position.y] : [point.x, point.y]));
+                konvaLayer.batchDraw();
             });
             handle.on('dragend', (e) => {
                 e.cancelBubble = true;
-                if (!isArea && !activeLinearVertexDrags.has(handle)) return;
+                if (!activeVertexDrags.has(handle)) return;
                 try {
                     const position = handle.position();
-                    segment.points_json[index] = { x: position.x, y: position.y };
+                    const point = { x: position.x, y: position.y };
+                    if (isArea) {
+                        const proposed = segment.points_json.slice();
+                        proposed[index] = point;
+                        if (!validateAreaPolygon(proposed)) {
+                            handle.position(segment.points_json[index]);
+                            line.points(segment.points_json.flatMap(point => [point.x, point.y]));
+                            konvaLayer.batchDraw();
+                            return;
+                        }
+                        snapshot();
+                        segment.points_json = proposed;
+                    } else {
+                        segment.points_json[index] = point;
+                    }
                     segment.updatedAt = timestamp();
                     segment.updated_at = segment.updatedAt;
                     trackTakeoffObjects([{ type: 'segment', ref: segment }]);
@@ -1658,7 +1745,7 @@
                     renderProperties();
                     markDirty({ objectsTracked: true });
                 } finally {
-                    if (!isArea) finishLinearVertexDrag(handle);
+                    finishVertexDrag(handle);
                 }
             });
             handle.on('mouseenter', () => {
@@ -1670,8 +1757,11 @@
             handle.on('dblclick dbltap', (e) => {
                 e.cancelBubble = true;
                 if (segment.points_json.length <= 2) return;
+                const proposed = isArea ? segment.points_json.filter((_, pointIndex) => pointIndex !== index) : null;
+                if (proposed && !validateAreaPolygon(proposed)) return;
                 snapshot();
-                segment.points_json.splice(index, 1);
+                if (proposed) segment.points_json = proposed;
+                else segment.points_json.splice(index, 1);
                 destroySegmentNodes(segment);
                 createSegmentNode(segment);
                 selectElement('segment', segment);
@@ -2275,6 +2365,9 @@
         }
         const last = state.draftArea.points[state.draftArea.points.length - 1];
         if (Math.hypot(pos.x - last.x, pos.y - last.y) < 0.5) return;
+        if (state.draftArea.points.length >= 3) {
+            return finishArea([...state.draftArea.points, pos]);
+        }
         state.draftArea.points.push(pos);
         const vertex = createVertexHandleNode(pos, 'area', layer.color || '#2563eb', handleR, handleStroke, {
             draggable: false,
@@ -2285,9 +2378,6 @@
         konvaLayer.add(vertex);
         updateAreaDraftPreview(state.draftArea.points);
         konvaLayer.batchDraw();
-        if (state.draftArea.points.length >= 4) {
-            finishArea();
-        }
     }
 
     function destroyAreaDraftNodes() {
@@ -2300,8 +2390,8 @@
         flushKonvaCanvasDraw();
     }
 
-    function finishArea() {
-        if (!state.draftArea || state.draftArea.points.length < 3) return false;
+    function finishArea(points = state.draftArea?.points) {
+        if (!state.draftArea || points.length < 3) return false;
         if (!requirePlanScale('area')) {
             destroyAreaDraftNodes();
             return false;
@@ -2311,6 +2401,7 @@
             showToast('Select a takeoff layer before drawing.', 'error');
             return false;
         }
+        if (!validateAreaPolygon(points)) return false;
         snapshot();
         const segment = {
             client_uid: uid(),
@@ -2320,7 +2411,7 @@
             takeoff_type: 'area',
             type: 'area',
             page_number: Number(pageNum || 1),
-            points_json: state.draftArea.points.map(p => ({ ...p })),
+            points_json: points.map(p => ({ ...p })),
             measured_area: 0,
             multiplier: layerMultiplier(layer),
             total_area: 0,
@@ -2732,13 +2823,7 @@
     function executeDeleteLayer(layer) {
         if (!layer) return;
         snapshot();
-        state.markers.filter(marker => marker.layer_client_uid === layer.client_uid).forEach(destroyMarkerNodes);
-        state.segments.filter(segment => segment.layer_client_uid === layer.client_uid).forEach(destroySegmentNodes);
-        state.markers = state.markers.filter(marker => marker.layer_client_uid !== layer.client_uid);
-        state.segments = state.segments.filter(segment => segment.layer_client_uid !== layer.client_uid);
-        state.layers = state.layers.filter(row => row !== layer);
-        if (state.selectedLayerUid === layer.client_uid) state.selectedLayerUid = state.layers[0]?.client_uid || null;
-        state.selectedLayerUids.delete(layer.client_uid);
+        deleteLayerWithoutConfirm(layer);
         state.selectedElement = null;
         markDirty({ pageFallback: true });
         renderAll();
@@ -2801,7 +2886,7 @@
             if (!window.confirm(msg)) return;
         }
         snapshot();
-        layer.name = name.trim() || layer.name;
+        applyTakeoffLayerNamePatch(layer, { name: name.trim() || layer.name });
         layer.group_name = group.trim() || 'Ungrouped';
         layer.takeoff_type = nextNorm.type;
         layer.type = nextNorm.type;
@@ -2882,6 +2967,7 @@
         snapshot();
         let targetLayer = null;
         if (state.createLayerMode) {
+            applyTakeoffLayerNamePatch(state.createLayerMode, payload);
             Object.assign(state.createLayerMode, payload);
             state.selectedLayerUid = state.createLayerMode.client_uid;
             targetLayer = state.createLayerMode;
@@ -3087,13 +3173,7 @@
             if (action === 'show') layer.visible = 1;
             if (action === 'hide') layer.visible = 0;
             if (action === 'lock') layer.locked = 1;
-            if (action === 'delete') {
-                state.markers.filter(marker => marker.layer_client_uid === layer.client_uid).forEach(destroyMarkerNodes);
-                state.segments.filter(segment => segment.layer_client_uid === layer.client_uid).forEach(destroySegmentNodes);
-                state.markers = state.markers.filter(marker => marker.layer_client_uid !== layer.client_uid);
-                state.segments = state.segments.filter(segment => segment.layer_client_uid !== layer.client_uid);
-                state.layers = state.layers.filter(row => row !== layer);
-            }
+            if (action === 'delete') deleteLayerWithoutConfirm(layer);
         });
         state.selectedLayerUids.clear();
         setTakeoffPage(pageNum);
@@ -3476,24 +3556,24 @@
                 }
                 if (!state.undo.length) return;
                 event.preventDefault();
-                state.redo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+                state.redo.push(takeoffHistorySnapshot());
                 restore(state.undo.pop());
             }
             if ((event.ctrlKey || event.metaKey) && (key === 'y' || (key === 'z' && event.shiftKey))) {
                 if (!state.redo.length) return;
                 event.preventDefault();
-                state.undo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+                state.undo.push(takeoffHistorySnapshot());
                 restore(state.redo.pop());
             }
         });
         root._takeoffUndoHandler = () => {
             if (!state.undo.length) return;
-            state.redo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+            state.redo.push(takeoffHistorySnapshot());
             restore(state.undo.pop());
         };
         root._takeoffRedoHandler = () => {
             if (!state.redo.length) return;
-            state.undo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+            state.undo.push(takeoffHistorySnapshot());
             restore(state.redo.pop());
         };
     }
@@ -3820,7 +3900,7 @@
 
     function deactivateLayerForInsert() {
         if (state.draftLine) finishLinear();
-        if (state.draftArea) finishArea();
+        if (state.draftArea && !finishArea()) destroyAreaDraftNodes();
         state.selectedLayerUid = null;
         state.selectedLayerUids.clear();
         state.continuousTool = false;
@@ -3918,6 +3998,21 @@
         ]);
     }
 
+    function applyTakeoffLayerNamePatch(layer, patch, fallbackKey = '') {
+        if (patch.name !== undefined) {
+            const previousName = String(layer.name || '');
+            layer.name = String(patch.name);
+            if (layer.name === previousName) return;
+            const integrationKey = String(layer.integration_key || layer.metadata_json?.project_layer_id
+                || layer.client_uid || layer.id || fallbackKey);
+            pendingLayerNameUpdates.set(integrationKey, {
+                integration_key: integrationKey,
+                name: layer.name,
+                generation: ++takeoffDirtyGeneration
+            });
+        }
+    }
+
     function renameLayer(layer) {
         if (!layer) return;
         const renameFn = window.parent?.openRenameModal || window.openRenameModal;
@@ -3929,7 +4024,7 @@
                 onSave: (newName) => {
                     if (!newName || !newName.trim()) return;
                     snapshot();
-                    layer.name = newName.trim();
+                    applyTakeoffLayerNamePatch(layer, { name: newName.trim() });
                     markDirty();
                     renderAll();
                 }
@@ -3939,7 +4034,7 @@
         const name = prompt('Layer name', layer.name || '');
         if (!name) return;
         snapshot();
-        layer.name = name.trim() || layer.name;
+        applyTakeoffLayerNamePatch(layer, { name: name.trim() || layer.name });
         markDirty();
         renderAll();
     }
@@ -4064,7 +4159,7 @@
         const locked = isElementLocked(ref);
         const isArea = type === 'segment' && String(ref.takeoff_type || ref.type || '').toLowerCase() === 'area';
         const measuredLabel = type === 'marker' ? 'Quantity' : (isArea ? 'Area' : 'Length');
-        const measuredValue = type === 'marker' ? num(ref.quantity) : (isArea ? num(ref.total_area) : num(ref.total_length));
+        const measuredValue = type === 'marker' ? num(ref.quantity) : (isArea ? calculateAreaQuantity(ref) : num(ref.total_length));
         el.innerHTML = `
             <div class="takeoff-panel-header"><div class="takeoff-title">Properties</div><span class="takeoff-list-meta">${type}</span></div>
             <div class="takeoff-panel-section">
@@ -4246,11 +4341,11 @@
     }
 
     function hasActiveTakeoffGesture() {
-        return Boolean(state.draftLine || state.draftArea || activeLinearVertexDrags.size);
+        return Boolean(state.draftLine || state.draftArea || activeVertexDrags.size);
     }
 
-    function finishLinearVertexDrag(handle) {
-        if (activeLinearVertexDrags.delete(handle)) scheduleDeferredTakeoffSnapshot();
+    function finishVertexDrag(handle) {
+        if (activeVertexDrags.delete(handle)) scheduleDeferredTakeoffSnapshot();
     }
 
     function scheduleDeferredTakeoffSnapshot() {
@@ -4319,6 +4414,13 @@
             dirtyIds: protectedLayerIds,
             deletedIds: deletedTakeoffLayers
         });
+        for (const [kind, result] of [['layers', layerResult], ['markers', markerResult], ['segments', segmentResult]]) {
+            result.addedIds.forEach(id => takeoffRemoteHistoryAdditions.set(`${kind}:${id}`, incomingRevision));
+        }
+        normalized.layers.forEach(layer => {
+            const id = String(layer.client_uid);
+            if (!protectedLayerIds.has(id)) takeoffLayerBaselines.set(id, takeoffLayerFingerprint(layer));
+        });
 
         const nextObjectRefs = new Set([...markerResult.rows, ...segmentResult.rows]);
         state.markers.forEach(marker => {
@@ -4362,6 +4464,18 @@
         return true;
     }
 
+    function takeoffLayerFingerprint(layer) {
+        const { quantity, baseQuantity, base_quantity, seed_quantity, ...properties } =
+            persistLayerCostSnapshot({ ...layer });
+        return JSON.stringify({
+            ...properties,
+            baseQuantity: num(baseQuantity ?? base_quantity ?? seed_quantity ?? properties.metadata_json?.base_quantity)
+        }, (_key, value) => {
+            if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+            return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+        });
+    }
+
     function buildSaveTakeoffPayload() {
         state.layers.forEach(persistLayerCostSnapshot);
         const sentPages = dirtyTakeoffPages.size ? [...dirtyTakeoffPages] : [Number(pageNum || 1)];
@@ -4373,8 +4487,10 @@
         const objectBaseVersions = Object.fromEntries(sentObjectIds.map(id => [id, takeoffObjectBaseVersions.get(id) ?? null]));
         const fallbackPages = dirtyTakeoffPages.size ? [...dirtyTakeoffPages] : (sentObjectIds.length ? [] : sentPages);
         const sentDeletedLayerIds = [...deletedTakeoffLayers];
-        const sentLayerIds = state.layers.map(layer => String(layer?.client_uid || layer?.integration_key
-            || layer?.metadata_json?.project_layer_id || layer?.id || '')).filter(Boolean);
+        const sentLayerFingerprints = new Map(state.layers.map(layer => [
+            String(layer.client_uid || layer.id || ''), takeoffLayerFingerprint(layer)
+        ]).filter(([id, fingerprint]) => id && takeoffLayerBaselines.get(id) !== fingerprint));
+        const sentLayerIds = [...sentLayerFingerprints.keys()];
         const sentLayerNameUpdates = [...pendingLayerNameUpdates.values()].map(update => ({ ...update }));
         return {
             sentPages,
@@ -4385,13 +4501,16 @@
             sentObjectGenerations,
             sentDeletedLayerIds,
             sentLayerIds,
+            sentLayerFingerprints,
             sentLayerNameUpdates,
             body: {
                 drawing_id: fileId,
                 project_id: typeof projectId !== 'undefined' ? projectId : 0,
                 estimate_key: currentEstimateKey(),
-                replace_layers: 1,
+                inherit_legacy: takeoffInheritsLegacy ? 1 : 0,
                 layers: state.layers,
+                dirty_layer_ids: sentLayerIds,
+                existing_layer_ids: sentLayerIds.filter(id => takeoffLayerBaselines.has(id)),
                 markers: state.markers.map(marker => ({
                     ...stripNodes(marker),
                     metadata_json: { ...(marker.metadata_json || {}), element_locked: isObjectIndividuallyLocked(marker) ? 1 : 0,
@@ -4416,7 +4535,7 @@
     }
 
     function validateTakeoffSaveAcknowledgement(data, sentDirtyObjectIds, sentDeletedObjectIds,
-        sentLayerIds, sentDeletedLayerIds) {
+        sentLayerIds, sentDeletedLayerIds, sentLayerFingerprints, sentLayerBaselines, sentLayerNameUpdates) {
         if (!data || !Array.isArray(data.layers) || !Array.isArray(data.markers)
             || !Array.isArray(data.segments) || !Number.isInteger(Number(data.revision))
             || Number(data.revision) < 1) {
@@ -4428,10 +4547,14 @@
         const restoredDeletedObjectIds = (sentDeletedObjectIds || []).filter(id => storedObjectIds.has(String(id)));
 
         const storedLayerKeys = new Set();
+        const storedLayers = new Map();
         data.layers.forEach(layer => [layer?.client_uid, layer?.integration_key,
             layer?.metadata_json?.project_layer_id, layer?.id]
             .filter(value => value !== undefined && value !== null && String(value) !== '')
-            .forEach(value => storedLayerKeys.add(String(value))));
+            .forEach(value => {
+                storedLayerKeys.add(String(value));
+                storedLayers.set(String(value), layer);
+            }));
         const missingLayerIds = (sentLayerIds || []).filter(id => !storedLayerKeys.has(String(id)));
         const restoredDeletedLayerIds = (sentDeletedLayerIds || []).filter(id => storedLayerKeys.has(String(id)));
 
@@ -4439,12 +4562,41 @@
             || restoredDeletedLayerIds.length) {
             throw new Error('The server acknowledgement does not contain the complete Takeoff state. Changes remain unsaved.');
         }
+        const explicitlyRenamedLayers = new Set();
+        for (const { integration_key, name } of sentLayerNameUpdates) {
+            const stored = storedLayers.get(String(integration_key));
+            const expectedName = String(name).replace(/^[ \t\n\r\0\v]+|[ \t\n\r\0\v]+$/g, '');
+            if (stored?.name !== expectedName) {
+                throw new Error('The server acknowledgement does not contain the submitted Takeoff layer changes.');
+            }
+            explicitlyRenamedLayers.add(stored);
+        }
+        for (const [id, fingerprint] of sentLayerFingerprints) {
+            const sent = JSON.parse(fingerprint);
+            const storedLayer = storedLayers.get(id);
+            if (explicitlyRenamedLayers.has(storedLayer)) delete sent.name;
+            const base = JSON.parse(sentLayerBaselines.get(id) || '{}');
+            const stored = JSON.parse(takeoffLayerFingerprint(storedLayer));
+            if (!takeoffLayerChangesAcknowledged(sent, base, stored)) {
+                throw new Error('The server acknowledgement does not contain the submitted Takeoff layer changes.');
+            }
+        }
         return {
             revision: Number(data.revision),
             layerCount: data.layers.length,
             markerCount: data.markers.length,
             segmentCount: data.segments.length,
         };
+    }
+
+    function takeoffLayerChangesAcknowledged(sent, base, stored) {
+        return Object.entries(sent).every(([key, value]) => {
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+                return takeoffLayerChangesAcknowledged(value, base?.[key], stored?.[key]);
+            }
+            const serialized = JSON.stringify(value);
+            return serialized === JSON.stringify(base?.[key]) || serialized === JSON.stringify(stored?.[key]);
+        });
     }
 
     function hasPendingTakeoffMutations() {
@@ -4484,8 +4636,10 @@
                 ...dirtySegments.map(s => String(s.layer_client_uid || '')),
                 ...dirtyMarkers.map(m => String(m.layer_client_uid || ''))
             ]);
+            const changedLayers = new Set(body.dirty_layer_ids);
             const compactLayers = (body.layers || [])
-                .filter(l => !dirtyObjectSet.size || referencedLayers.has(String(l.client_uid || l.id || '')))
+                .filter(l => !dirtyObjectSet.size || referencedLayers.has(String(l.client_uid || l.id || ''))
+                    || changedLayers.has(String(l.client_uid || l.id || '')))
                 .map(compactLayerForKeepalive);
             const compactSummary = (body.summary || []).filter(row =>
                 !referencedLayers.size || referencedLayers.has(String(row.layerUid || ''))
@@ -4494,8 +4648,11 @@
                 drawing_id: body.drawing_id,
                 project_id: body.project_id,
                 estimate_key: body.estimate_key,
+                inherit_legacy: body.inherit_legacy,
                 partial_keepalive: 1,
                 layers: compactLayers,
+                dirty_layer_ids: body.dirty_layer_ids,
+                existing_layer_ids: body.existing_layer_ids,
                 markers: dirtyMarkers,
                 segments: dirtySegments,
                 summary: compactSummary,
@@ -4520,12 +4677,15 @@
 
     function performSaveTakeoff(silent = false, rejectOnError = false) {
         const { sentPages, sentGenerations, sentObjectIds, sentDirtyObjectIds, sentDeletedObjectIds,
-            sentObjectGenerations, sentDeletedLayerIds, sentLayerIds, sentLayerNameUpdates, body } = buildSaveTakeoffPayload();
+            sentObjectGenerations, sentDeletedLayerIds, sentLayerIds, sentLayerFingerprints,
+            sentLayerNameUpdates, body } = buildSaveTakeoffPayload();
+        const sentLayerBaselines = new Map(sentLayerIds.map(id => [id, takeoffLayerBaselines.get(id)]));
         postTakeoffSaveStatus('saving');
         return request('save_state', body).then(res => {
             if (res.status !== 'success') throw new Error(res.msg || 'Save failed');
             const acknowledgement = validateTakeoffSaveAcknowledgement(res.data, sentDirtyObjectIds,
-                sentDeletedObjectIds, sentLayerIds, sentDeletedLayerIds);
+                sentDeletedObjectIds, sentLayerIds, sentDeletedLayerIds, sentLayerFingerprints, sentLayerBaselines,
+                sentLayerNameUpdates);
             const acknowledgedObjects = new Map([...res.data.markers, ...res.data.segments]
                 .map(row => [String(row?.client_uid || ''), row]).filter(([id]) => id));
             takeoffKnownServerRevision = Math.max(takeoffKnownServerRevision, Number(res.data?.revision || 0));
@@ -4543,6 +4703,7 @@
                     // just acknowledged so the drain save does not conflict with
                     // this client's own preceding write.
                     if (acknowledgedVersion) takeoffObjectBaseVersions.set(id, acknowledgedVersion);
+                    else if (sentDeletedObjectIds.includes(id) && !acknowledged) takeoffObjectBaseVersions.set(id, null);
                     return;
                 }
                 dirtyTakeoffObjects.delete(id);
@@ -4552,9 +4713,13 @@
                 if (current) {
                     current._serverUpdatedAt = acknowledgedVersion || current.updated_at || current.updatedAt || timestamp();
                     takeoffObjectBaseVersions.set(id, current._serverUpdatedAt);
-                } else takeoffObjectBaseVersions.delete(id);
+                } else takeoffObjectBaseVersions.set(id, null);
             });
-            (sentDeletedLayerIds || []).forEach(id => deletedTakeoffLayers.delete(id));
+            sentLayerFingerprints.forEach((fingerprint, id) => takeoffLayerBaselines.set(id, fingerprint));
+            (sentDeletedLayerIds || []).forEach(id => {
+                deletedTakeoffLayers.delete(id);
+                takeoffLayerBaselines.delete(id);
+            });
             sentLayerNameUpdates.forEach(sent => {
                 const pending = pendingLayerNameUpdates.get(sent.integration_key);
                 if (pending?.generation === sent.generation) pendingLayerNameUpdates.delete(sent.integration_key);
@@ -4569,6 +4734,9 @@
             const receipt = {
                 persisted: true,
                 ...acknowledgement,
+                projectId: body.project_id,
+                drawingId: body.drawing_id,
+                estimateKey: body.estimate_key,
                 dirtyRemaining: hasPendingTakeoffMutations()
             };
             if (!receipt.dirtyRemaining) hasPendingManualCanvasCheckpoint = false;
@@ -4589,10 +4757,11 @@
     }
 
     function loadTakeoff(options = {}) {
+        takeoffInheritsLegacy = new URLSearchParams(window.location.search).get('inherit_legacy') === '1';
         return Promise.all([
             request('bootstrap', {}, 'GET'),
             request('state', { drawing_id: fileId, estimate_key: currentEstimateKey(),
-                inherit_legacy: new URLSearchParams(window.location.search).get('inherit_legacy') === '1' ? 1 : 0 }, 'GET'),
+                inherit_legacy: takeoffInheritsLegacy ? 1 : 0 }, 'GET'),
         ]).then(([boot, loaded]) => {
             if (boot.status === 'success') {
                 state.catalog = boot.catalog || state.catalog;
@@ -4636,6 +4805,11 @@
                     }
                 });
                 state.layers = dedupedLayers;
+                takeoffLayerBaselines.clear();
+                takeoffRemoteHistoryAdditions.clear();
+                state.layers.forEach(layer => {
+                    takeoffLayerBaselines.set(String(layer.client_uid), takeoffLayerFingerprint(layer));
+                });
                 const seenMarkerIds = new Set();
                 state.markers = (data.markers || []).map(m => {
                     const rawLayerKey = String(m.layer_client_uid || dbLayerIdMap.get(String(m.layer_id)) || m.layer_id || '');
@@ -5203,8 +5377,7 @@
             return true;
         }
         if (state.draftArea?.points.length >= 3) {
-            finishArea();
-            return true;
+            return finishArea();
         }
         return false;
     };
@@ -5225,10 +5398,7 @@
             return 'cancelled';
         }
         if (state.draftArea) {
-            if (state.draftArea.points?.length >= 3) {
-                finishArea();
-                return 'finished';
-            }
+            if (finishArea()) return 'finished';
             clearDrafts();
             return 'cancelled';
         }
@@ -5271,11 +5441,7 @@
                 }
             }
             if (state.draftArea) {
-                if (state.draftArea.points?.length >= 3) {
-                    finishArea();
-                } else {
-                    clearDrafts();
-                }
+                if (!finishArea()) clearDrafts();
             }
             flushPendingProjectStateEmit();
             setTool('smart');
@@ -5347,7 +5513,7 @@
     window.projectTakeoffUndo = function () {
         if (state.draftLine) return undoLinearPoint();
         if (!state.undo.length) return false;
-        state.redo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+        state.redo.push(takeoffHistorySnapshot());
         if (state.redo.length > MAX_TAKEOFF_HISTORY) state.redo.shift();
         restore(state.undo.pop());
         return true;
@@ -5355,7 +5521,7 @@
 
     window.projectTakeoffRedo = function () {
         if (!state.redo.length) return false;
-        state.undo.push(JSON.stringify({ layers: state.layers, markers: state.markers.map(stripNodes), segments: state.segments.map(stripNodes) }));
+        state.undo.push(takeoffHistorySnapshot());
         if (state.undo.length > MAX_TAKEOFF_HISTORY) state.undo.shift();
         restore(state.redo.pop());
         return true;
@@ -5568,20 +5734,7 @@
         const prevSubtype = normalizeLinearSubtype(layer.takeoff_subtype || layer.original_takeoff_type || layer.takeoff_type || layer.type);
         let nextType = prevType;
         let nextSubtype = prevSubtype;
-        if (patch.name !== undefined) {
-            const previousName = String(layer.name || '');
-            const nextName = String(patch.name);
-            layer.name = nextName;
-            if (nextName !== previousName) {
-                const integrationKey = String(layer.integration_key || layer.metadata_json?.project_layer_id
-                    || layer.client_uid || layer.id || layerKey);
-                pendingLayerNameUpdates.set(integrationKey, {
-                    integration_key: integrationKey,
-                    name: nextName,
-                    generation: ++takeoffDirtyGeneration
-                });
-            }
-        }
+        applyTakeoffLayerNamePatch(layer, patch, layerKey);
         if (patch.tag !== undefined) {
             layer.tag = String(patch.tag);
             layer.metadata_json = { ...(layer.metadata_json || {}), tag: layer.tag };
@@ -5806,9 +5959,7 @@
     window.projectTakeoffSetZoom = function (percent) {
         if (!canvas || typeof canvas.setViewportTransform !== 'function') return null;
         const zoom = Math.max(0.25, Math.min(4.0, Number(percent || 100) / 100));
-        const center = typeof canvas.getVpCenter === 'function'
-            ? canvas.getVpCenter()
-            : { x: canvas.getWidth() / 2, y: canvas.getHeight() / 2 };
+        const center = { x: canvas.getWidth() / 2, y: canvas.getHeight() / 2 };
         if (typeof canvas.zoomToPoint === 'function') canvas.zoomToPoint(center, zoom);
         else canvas.setZoom(zoom);
         if (typeof clampViewportTransform === 'function') {
@@ -5831,8 +5982,7 @@
     };
 
     window.projectTakeoffFitToView = function () {
-        if (typeof fitPdfToView === 'function') {
-            fitPdfToView(true);
+        if (typeof fitPdfToView === 'function' && fitPdfToView(true)) {
             return window.projectTakeoffGetZoom();
         }
         return null;

@@ -307,6 +307,10 @@
         async function loadCalibrationForPage(showNotice) {
             const requestedPage = Number(pageNum || 1);
             const startEpoch = scaleMutationEpoch;
+            // Use only this sheet's cached calibration while its request is in flight.
+            pixelsPerFoot = Number(window.sheetScales[requestedPage]) || 0;
+            window.pixelsPerFoot = pixelsPerFoot;
+            setScaleDisplay(pixelsPerFoot > 0 ? 'Custom' : '');
             try {
                 const scale = await takeoffScaleRequest('scale', { drawing_id: fileId, estimate_key: takeoffEstimateKey, page_number: requestedPage });
                 if (requestedPage !== Number(pageNum || 1) || startEpoch !== scaleMutationEpoch) return;
@@ -1960,7 +1964,7 @@
                 panContainer.addEventListener('pointerdown', evt => {
                     // Annotation placement owns the complete first gesture, even if
                     // the previously selected tool was Hand/Pan.
-                    if (pendingPlacementTool) return;
+                    if (pendingPlacementTool || (evt.pointerType === 'touch' && lastPinchCenter)) return;
                     const panActive = konvaPanMode || konvaTemporaryPan
                         || Boolean(window.projectTakeoffIsPanModeActive?.());
                     if (!panActive || (evt.button !== 0 && evt.button !== 1 && evt.button !== 2)) return;
@@ -1973,6 +1977,7 @@
                     try { panContainer.setPointerCapture(evt.pointerId); } catch (e) { }
                 }, true);
                 panContainer.addEventListener('pointermove', evt => {
+                    if (evt.pointerType === 'touch' && lastPinchCenter) return;
                     if (!konvaIsPanning || !panStart) return;
                     evt.preventDefault();
                     evt.stopImmediatePropagation();
@@ -2412,30 +2417,35 @@
         window.projectTakeoffDeleteSelectedAnnotation = deleteSelected;
 
         // --- PINCH ZOOM & PAN (GESTOS TÃCTILES MEJORADOS) ---
-        const canvasWrapper = document.querySelector('.upper-canvas');
+        const pinchSurface = document.getElementById('canvas-wrapper');
+        const fabricSurface = document.querySelector('.upper-canvas');
         let lastDist = 0;
-        let lastClientX = 0;
-        let lastClientY = 0;
+        let lastPinchCenter = null;
 
-        if (canvasWrapper) {
-            canvasWrapper.addEventListener('touchstart', function (e) {
+        if (pinchSurface && fabricSurface) {
+            pinchSurface.addEventListener('touchstart', function (e) {
                 if (e.touches.length === 2) {
+                    window.releaseTakeoffPointerState?.();
                     // Calcular distancia inicial
                     const dx = e.touches[0].clientX - e.touches[1].clientX;
                     const dy = e.touches[0].clientY - e.touches[1].clientY;
                     lastDist = Math.sqrt(dx * dx + dy * dy);
 
                     // Calcular centro inicial para el Pan
-                    lastClientX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-                    lastClientY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+                    lastPinchCenter = {
+                        clientX: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+                        clientY: (e.touches[0].clientY + e.touches[1].clientY) / 2
+                    };
 
                     e.preventDefault();
+                    e.stopPropagation();
                 }
-            }, { passive: false });
+            }, { capture: true, passive: false });
 
-            canvasWrapper.addEventListener('touchmove', function (e) {
+            pinchSurface.addEventListener('touchmove', function (e) {
                 if (e.touches.length === 2) {
                     e.preventDefault();
+                    e.stopPropagation();
 
                     // 1. CALCULAR ZOOM (Escala)
                     const dx = e.touches[0].clientX - e.touches[1].clientX;
@@ -2443,44 +2453,47 @@
                     const dist = Math.sqrt(dx * dx + dy * dy);
 
                     // 2. CALCULAR PAN (Movimiento)
-                    const currentClientX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-                    const currentClientY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-
-                    const deltaX = currentClientX - lastClientX;
-                    const deltaY = currentClientY - lastClientY;
-
-                    // Aplicar Pan (Mover el canvas)
-                    const vpt = canvas.viewportTransform;
-                    vpt[4] += deltaX;
-                    vpt[5] += deltaY;
-                    clampViewportTransform(vpt);
+                    const center = {
+                        clientX: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+                        clientY: (e.touches[0].clientY + e.touches[1].clientY) / 2
+                    };
 
                     // Aplicar Zoom
-                    if (lastDist > 0) {
+                    if (lastPinchCenter && lastDist > 0) {
                         const scale = dist / lastDist;
                         let newZoom = canvas.getZoom() * scale;
                         const minZoom = Math.min(0.25, pdfFitZoom ? pdfFitZoom * 0.5 : 0.25);
-                        if (newZoom > 4.0) newZoom = 4.0; if (newZoom < minZoom) newZoom = minZoom;
+                        newZoom = Math.max(minZoom, Math.min(4, newZoom));
 
-                        // Zoom hacia el punto central de los dedos
-                        const point = new fabric.Point(currentClientX, currentClientY);
+                        const rect = fabricSurface.getBoundingClientRect();
+                        const scaleX = rect.width ? canvas.getWidth() / rect.width : 1;
+                        const scaleY = rect.height ? canvas.getHeight() / rect.height : 1;
+                        const point = new fabric.Point(
+                            (center.clientX - rect.left) * scaleX,
+                            (center.clientY - rect.top) * scaleY
+                        );
+                        const vpt = canvas.viewportTransform;
+                        vpt[4] += (center.clientX - lastPinchCenter.clientX) * scaleX;
+                        vpt[5] += (center.clientY - lastPinchCenter.clientY) * scaleY;
+                        // Fabric commits through the clamped setViewportTransform.
                         canvas.zoomToPoint(point, newZoom);
-                        clampViewportTransform(canvas.viewportTransform);
-                        canvas.setViewportTransform(canvas.viewportTransform);
                         notifyTakeoffZoomChanged('pinch');
-                        updateTextScales(newZoom);
-                        if (useKonvaRuler) syncKonvaToFabric();
-                        schedulePdfRerender();
+                        scheduleViewportFrameUpdate(canvas.getZoom(), center);
                     }
 
                     // Actualizar referencias para el siguiente frame
                     lastDist = dist;
-                    lastClientX = currentClientX;
-                    lastClientY = currentClientY;
-
-                    canvas.requestRenderAll();
+                    lastPinchCenter = center;
                 }
-            }, { passive: false });
+            }, { capture: true, passive: false });
+
+            function resetPinch() {
+                lastDist = 0;
+                lastPinchCenter = null;
+            }
+            // Keep end/cancel available to the canvas gesture cleanup handlers.
+            pinchSurface.addEventListener('touchend', resetPinch, { capture: true, passive: true });
+            pinchSurface.addEventListener('touchcancel', resetPinch, { capture: true, passive: true });
         }
 
         canvas.on('mouse:up', function (opt) {
@@ -2650,27 +2663,32 @@
         }
 
         function fitPdfToView(force = false, options = {}) {
-            if (!pdfWorldWidth || !pdfWorldHeight || !wrapperHasSize()) return;
+            const image = canvas.backgroundImage;
+            const width = pdfWorldWidth || image?.getScaledWidth?.() || image?.width;
+            const height = pdfWorldHeight || image?.getScaledHeight?.() || image?.height;
+            if (!width || !height || !wrapperHasSize()) return false;
             const w = getCanvasWrapper();
             const availableW = Math.max(120, w.clientWidth - PDF_PADDING * 2);
             const availableH = Math.max(120, w.clientHeight - PDF_PADDING * 2);
-            const nextFit = Math.min(availableW / pdfWorldWidth, availableH / pdfWorldHeight);
-            if (!isFinite(nextFit) || nextFit <= 0) return;
+            const nextFit = Math.min(availableW / width, availableH / height);
+            if (!isFinite(nextFit) || nextFit <= 0) return false;
             pdfFitZoom = nextFit;
             if (options && options.preserveViewport) {
-                return;
+                return false;
             }
             if (force || Math.abs(canvas.getZoom() - nextFit) < 0.02 || canvas.getZoom() === 1) {
-                centerPdfAtZoom(nextFit);
+                centerPdfAtZoom(nextFit, width, height);
                 hasInitialPdfFit = true;
+                return true;
             }
+            return false;
         }
 
-        function centerPdfAtZoom(zoom) {
+        function centerPdfAtZoom(zoom, width, height) {
             const w = getCanvasWrapper();
-            if (!w || !pdfWorldWidth || !pdfWorldHeight) return;
-            const left = Math.max(PDF_PADDING, (w.clientWidth - pdfWorldWidth * zoom) / 2);
-            const top = Math.max(PDF_PADDING, (w.clientHeight - pdfWorldHeight * zoom) / 2);
+            if (!w) return;
+            const left = Math.max(PDF_PADDING, (w.clientWidth - width * zoom) / 2);
+            const top = Math.max(PDF_PADDING, (w.clientHeight - height * zoom) / 2);
             canvas.setViewportTransform([zoom, 0, 0, zoom, left, top]);
             notifyTakeoffZoomChanged('fit');
             if (useKonvaRuler) syncKonvaToFabric();
@@ -4160,7 +4178,10 @@
                 const rawFilename = runtimeFilename;
                 const extMatch = rawFilename.match(/\.([0-9a-z]+)$/i);
                 const baseName = rawFilename.replace(/\.[^/.]+$/, "");
-                const isPdf = !!pdfDoc || (extMatch && extMatch[1].toLowerCase() === 'pdf');
+                const requestedPdf = pdfDoc;
+                const requestedPage = pageNum;
+                const isPdf = !!requestedPdf || (extMatch && extMatch[1].toLowerCase() === 'pdf');
+                const exportPdf = isPdf && typeof window.jspdf?.jsPDF === 'function';
 
                 let exportCanvas = document.createElement('canvas');
                 let ctx = exportCanvas.getContext('2d');
@@ -4168,25 +4189,27 @@
                 let worldH = 0;
                 let exportScale = 1.5;
 
-                if (pdfDoc) {
-                    const page = await pdfDoc.getPage(pageNum);
-                    const viewport = page.getViewport({ scale: exportScale });
-                    exportCanvas.width = Math.floor(viewport.width);
-                    exportCanvas.height = Math.floor(viewport.height);
-                    worldW = viewport.width / exportScale;
-                    worldH = viewport.height / exportScale;
-                    ctx.fillStyle = '#ffffff';
-                    ctx.fillRect(0, 0, exportCanvas.width, exportCanvas.height);
-                    await page.render({ canvasContext: ctx, viewport }).promise;
+                if (requestedPdf) {
+                    if (activePageSwitch || !canvas.backgroundImage || !pdfWorldWidth || !pdfWorldHeight) {
+                        showToast('Wait for the sheet to finish loading before exporting.', 'warning');
+                        return false;
+                    }
+                    worldW = pdfWorldWidth;
+                    worldH = pdfWorldHeight;
+                    exportScale = Math.min(exportScale, PDF_DETAIL_MAX_DIMENSION / Math.max(worldW, worldH),
+                        Math.sqrt(PDF_DETAIL_MAX_PIXELS / (worldW * worldH)));
+                    exportCanvas.width = Math.ceil(worldW * exportScale);
+                    exportCanvas.height = Math.ceil(worldH * exportScale);
                 } else if (canvas && canvas.backgroundImage) {
                     const bgImg = canvas.backgroundImage.getElement ? canvas.backgroundImage.getElement() : canvas.backgroundImage._element;
                     if (bgImg && (bgImg.naturalWidth || bgImg.width)) {
                         worldW = bgImg.naturalWidth || bgImg.width;
                         worldH = bgImg.naturalHeight || bgImg.height;
-                        exportCanvas.width = worldW;
-                        exportCanvas.height = worldH;
-                        exportScale = 1;
-                        ctx.drawImage(bgImg, 0, 0, worldW, worldH);
+                        exportScale = Math.min(1, PDF_DETAIL_MAX_DIMENSION / Math.max(worldW, worldH),
+                            Math.sqrt(PDF_DETAIL_MAX_PIXELS / (worldW * worldH)));
+                        exportCanvas.width = Math.floor(worldW * exportScale);
+                        exportCanvas.height = Math.floor(worldH * exportScale);
+                        ctx.drawImage(bgImg, 0, 0, exportCanvas.width, exportCanvas.height);
                     } else {
                         worldW = canvas.getWidth();
                         worldH = canvas.getHeight();
@@ -4216,37 +4239,45 @@
 
                 // Render Konva overlay (markers, counts, lines, areas, text notes, clouds)
                 if (konvaLayer) {
-                    const transformers = konvaLayer.find('Transformer');
-                    transformers.forEach(t => t.visible(false));
-
+                    const transformers = Array.from(konvaLayer.find('Transformer'), node => [node, node.visible()]);
                     const origPos = konvaLayer.position();
                     const origScale = konvaLayer.scale();
-
-                    konvaLayer.position({ x: 0, y: 0 });
-                    konvaLayer.scale({ x: exportScale, y: exportScale });
-                    konvaLayer.batchDraw();
-
-                    const konvaCanvas = konvaLayer.toCanvas({
-                        x: 0,
-                        y: 0,
-                        width: exportCanvas.width,
-                        height: exportCanvas.height,
-                        pixelRatio: 1
-                    });
-
-                    konvaLayer.position(origPos);
-                    konvaLayer.scale(origScale);
-                    transformers.forEach(t => t.visible(true));
-                    konvaLayer.batchDraw();
-
-                    ctx.drawImage(konvaCanvas, 0, 0);
+                    try {
+                        transformers.forEach(([node]) => node.visible(false));
+                        konvaLayer.position({ x: 0, y: 0 });
+                        konvaLayer.scale({ x: exportScale, y: exportScale });
+                        ctx.drawImage(konvaLayer.toCanvas({
+                            x: 0,
+                            y: 0,
+                            width: exportCanvas.width,
+                            height: exportCanvas.height,
+                            pixelRatio: 1
+                        }), 0, 0);
+                    } finally {
+                        konvaLayer.position(origPos);
+                        konvaLayer.scale(origScale);
+                        transformers.forEach(([node, visible]) => node.visible(visible));
+                        konvaLayer.batchDraw();
+                    }
                 }
 
-                const downloadFilename = isPdf
-                    ? `${baseName}_Sheet_${pageNum}_with_takeoff.pdf`
-                    : `${baseName}_with_takeoff.png`;
+                if (requestedPdf) {
+                    // The live annotation canvases have already been captured for the requested sheet.
+                    const page = await requestedPdf.getPage(requestedPage);
+                    const viewport = page.getViewport({ scale: exportScale });
+                    const background = document.createElement('canvas');
+                    background.width = exportCanvas.width;
+                    background.height = exportCanvas.height;
+                    const backgroundCtx = background.getContext('2d');
+                    await page.render({ canvasContext: backgroundCtx, viewport }).promise;
+                    ctx.globalCompositeOperation = 'destination-over';
+                    ctx.drawImage(background, 0, 0);
+                }
 
-                if (isPdf && window.jspdf) {
+                const sheetSuffix = isPdf ? `_Sheet_${requestedPage}` : '';
+                const downloadFilename = `${baseName}${sheetSuffix}_with_takeoff.${exportPdf ? 'pdf' : 'png'}`;
+
+                if (exportPdf) {
                     const { jsPDF } = window.jspdf;
                     const pdf = new jsPDF({
                         orientation: worldW > worldH ? 'landscape' : 'portrait',
@@ -4268,7 +4299,7 @@
                 return true;
             } catch (err) {
                 console.error('Download annotated drawing error:', err);
-                showToast('Failed to export drawing with marks, falling back to original.', 'warning');
+                showToast('Failed to export the drawing with its marks.', 'error');
                 return false;
             }
         };

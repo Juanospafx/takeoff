@@ -126,8 +126,10 @@ test('switching paints the loader first and conceals chunked rows until the late
         }
         assert.ok(getItem('third-179'));
         assert.equal(getItem('second-179'), null);
-        await advanceFrame();
-        await advanceFrame();
+        // A full final batch can leave one frame to observe iterator completion.
+        for (let frame = 0; frame < 3 && !overlay.hidden; frame++) {
+            await advanceFrame();
+        }
         assert.equal(overlay.hidden, true);
         assert.equal(main.classList.contains('is-switching-estimate'), false);
     } finally {

@@ -48,6 +48,7 @@
     let estimatingTableDirty = false;
     const estimatingLoadingMessages = new Map();
     let estimatingTableRenderGeneration = 0;
+    let estimatingTableEstimate = null;
     let estimateSwitchGeneration = 0;
     let preparingEstimateSwitch = false;
     const ESTIMATING_TABLE_CHUNK_SIZE = 60;
@@ -761,9 +762,17 @@
         renderStatus();
     }
 
+    function refreshReplacedEstimatingTable() {
+        if (estimatingTableEstimate && estimatingTableEstimate !== current()
+            && !$('estMainTable')?.contains(activeEditingElement())) {
+            renderTable();
+        }
+    }
+
     function renderAfterAsyncSave() {
         if (activeEditingElement()) {
             renderLiveSummary();
+            refreshReplacedEstimatingTable();
             return;
         }
         render();
@@ -2645,14 +2654,14 @@
         });
     }
 
-    function finalizeEstimatingTableRender(generation) {
-        if (generation !== estimatingTableRenderGeneration) return;
+    function finalizeEstimatingTableRender(isCurrent) {
+        if (!isCurrent()) return;
         root.querySelectorAll('input[type="checkbox"][data-indeterminate="true"]').forEach(cb => {
             cb.indeterminate = true;
         });
         if (!preparingEstimateSwitch && estimatingLoadingMessages.has('switch')) {
             const reveal = () => {
-                if (!preparingEstimateSwitch && generation === estimatingTableRenderGeneration) {
+                if (!preparingEstimateSwitch && isCurrent()) {
                     setEstimatingLoading(false, undefined, 'switch');
                 }
             };
@@ -2665,34 +2674,51 @@
         }
     }
 
-    function renderEstimatingRows(body, rows, emptyHtml, generation) {
-        if (!rows.length) {
-            body.innerHTML = emptyHtml;
-            finalizeEstimatingTableRender(generation);
-            return;
-        }
-        const canChunk = rows.length > ESTIMATING_TABLE_CHUNK_THRESHOLD
+    function renderEstimatingRows(body, candidates, candidateCount, emptyHtml, isCurrent) {
+        const canChunk = candidateCount > ESTIMATING_TABLE_CHUNK_THRESHOLD
             && typeof requestAnimationFrame === 'function';
         if (!canChunk) {
-            body.innerHTML = rows.join('');
-            finalizeEstimatingTableRender(generation);
+            const html = Array.from(candidates).join('');
+            if (!isCurrent()) return;
+            body.innerHTML = html || emptyHtml;
+            finalizeEstimatingTableRender(isCurrent);
             return;
         }
 
-        body.innerHTML = rows.slice(0, ESTIMATING_TABLE_CHUNK_SIZE).join('');
-        let offset = ESTIMATING_TABLE_CHUNK_SIZE;
+        let firstChunk = true;
+        let batchLimit = 20;
         const appendChunk = () => {
-            if (generation !== estimatingTableRenderGeneration || !body.isConnected) return;
-            const nextOffset = Math.min(offset + ESTIMATING_TABLE_CHUNK_SIZE, rows.length);
-            body.insertAdjacentHTML('beforeend', rows.slice(offset, nextOffset).join(''));
-            offset = nextOffset;
-            if (offset < rows.length) {
-                requestAnimationFrame(appendChunk);
+            if (!isCurrent()) return;
+            const startedAt = performance.now();
+            const rows = [];
+            let done = false;
+            while (rows.length < batchLimit) {
+                const next = candidates.next();
+                done = next.done;
+                if (done) break;
+                if (next.value) rows.push(next.value);
+                if (performance.now() - startedAt >= 8) break;
+            }
+            if (!isCurrent()) return;
+            const html = rows.join('');
+            if (firstChunk) {
+                body.innerHTML = done && !html ? emptyHtml : html;
+                firstChunk = false;
+            } else if (html) {
+                body.insertAdjacentHTML('beforeend', html);
+            }
+            if (done) {
+                finalizeEstimatingTableRender(isCurrent);
                 return;
             }
-            finalizeEstimatingTableRender(generation);
+            // Include HTML parsing and insertion in the next frame's row budget.
+            if (rows.length) {
+                const elapsed = Math.max(1, performance.now() - startedAt);
+                batchLimit = Math.max(1, Math.min(ESTIMATING_TABLE_CHUNK_SIZE, rows.length + 8, Math.floor(rows.length * 12 / elapsed)));
+            }
+            requestAnimationFrame(appendChunk);
         };
-        requestAnimationFrame(appendChunk);
+        appendChunk();
     }
 
     function renderTable() {
@@ -2700,6 +2726,12 @@
         const body = $('estTableBody');
         if (!head || !body) return;
         const renderGeneration = ++estimatingTableRenderGeneration;
+        const estimate = current();
+        estimatingTableEstimate = estimate;
+        const estimateId = String(estimate.id);
+        const isCurrent = () => renderGeneration === estimatingTableRenderGeneration
+            && current() === estimate && String(estimate.id) === estimateId
+            && body.isConnected && $('estTableBody') === body;
 
         const widths = getColumnWidths();
         const activeColumns = getOrderedActiveColumns();
@@ -2709,7 +2741,8 @@
             table.style.setProperty('--est-col-cost-item-w', `${costItemWidth}px`);
         }
 
-        const allSelectableItems = allItems().map(r => r.item).filter(it => !it.parentItemId && !it.parent_item_id && !it.assemblyParentId);
+        const items = allItems();
+        const allSelectableItems = items.map(r => r.item).filter(it => !it.parentItemId && !it.parent_item_id && !it.assemblyParentId);
         const totalSelectableCount = allSelectableItems.length;
         const totalSelectedCount = allSelectableItems.filter(it => ui.selected.has(String(it.id)) || ui.selected.has(it.id)).length;
         const isAllChecked = totalSelectableCount > 0 && totalSelectedCount === totalSelectableCount;
@@ -2739,105 +2772,124 @@
         </tr>`;
 
         const query = ui.search.trim().toLowerCase();
-        const html = [];
-        const summaryData = Calc.calculateSummary(current().groups, current().settings);
+        const summaryData = Calc.calculateSummary(estimate.groups, estimate.settings);
         const calculatedRows = summaryData.rows;
         const calculatedByItem = new Map(calculatedRows.map(row => [String(row.item.id), row.calc]));
         const totalSummaryCost = summaryData.direct?.totalCost || 0;
 
-        current().groups.forEach(group => {
-            const visible = (group.items || []).filter(item => {
-                const pId = item.parentItemId ?? item.parent_item_id ?? item.assemblyParentId;
-                if (pId) return false;
-                return !query || itemMatchesQuery(item, query);
-            });
-            const groupSubtotalCost = visible.reduce((sum, it) => {
-                const c = calculatedByItem.get(String(it.id)) || Calc.calculateItem(it, current().settings);
-                return sum + (c.materialCost || 0);
-            }, 0);
+        let candidateCount = estimate.groups.length + items.length;
+        if (ui.expandedAssemblies.size) {
+            for (const { item, calc } of calculatedRows) {
+                if (ui.expandedAssemblies.has(String(item.id))) {
+                    candidateCount += Math.max(1, calc.childRows?.length || getItemChildren(item).length);
+                }
+            }
+        }
 
-            const groupSelectableItems = visible;
-            const groupSelectedCount = groupSelectableItems.filter(it => ui.selected.has(String(it.id)) || ui.selected.has(it.id)).length;
-            const isGroupChecked = groupSelectableItems.length > 0 && groupSelectedCount === groupSelectableItems.length;
-            const isGroupIndeterminate = groupSelectedCount > 0 && groupSelectedCount < groupSelectableItems.length;
+        function* tableRows() {
+            for (const group of estimate.groups) {
+                const visible = [];
+                for (const item of group.items || []) {
+                    const pId = item.parentItemId ?? item.parent_item_id ?? item.assemblyParentId;
+                    if (!pId && (!query || itemMatchesQuery(item, query))) visible.push(item);
+                    if (query) yield null;
+                }
+                const groupSubtotalCost = visible.reduce((sum, it) => {
+                    const c = calculatedByItem.get(String(it.id)) || Calc.calculateItem(it, estimate.settings);
+                    return sum + (c.materialCost || 0);
+                }, 0);
 
-            html.push(`<tr class="est-group-row" data-group-id="${esc(group.id)}">
-                <td class="col-check">
-                    <div class="est-col-check-cell">
-                        <input type="checkbox" data-group-check="${esc(group.id)}" ${isGroupChecked ? 'checked' : ''} ${isGroupIndeterminate ? 'data-indeterminate="true"' : ''} aria-label="Select group">
-                    </div>
-                </td>
-                <td class="col-cost-item">
-                    <div class="est-group-header-cell">
-                        <button type="button" class="est-group-toggle-btn" data-toggle-group="${esc(group.id)}"><i class="fas fa-chevron-${group.expanded ? 'down' : 'right'}"></i></button>
-                        <input class="est-group-name-input" data-group-name="${esc(group.id)}" value="${esc(group.name)}">
-                    </div>
-                </td>
-                ${activeColumns.map(col => {
-                if (col.id === 'budget_code') {
-                    const bCode = group.costCode || '16-1...';
-                    return `<td><span class="est-budget-code-pill">${esc(bCode)} <span class="est-budget-code-clear">âœ•</span></span></td>`;
-                }
-                if (col.id === 'quantity') {
-                    return `<td class="text-right"><span class="est-group-item-count">${visible.length} x</span></td>`;
-                }
-                if (col.id === 'subtotal_item_cost') {
-                    return `<td class="text-right est-money est-group-subtotal" data-live-group-subtotal="${esc(group.id)}">${number(groupSubtotalCost, 2)}</td>`;
-                }
-                if (col.id === 'labor_margin') {
-                    const gMargin = Number(current()?.settings?.globalLaborMargin ?? 34.6);
-                    return `<td class="text-right est-group-labor-margin" data-live-group-labor-margin="${esc(group.id)}">${gMargin.toFixed(1)}%</td>`;
-                }
-                return `<td></td>`;
-            }).join('')}
-                <td class="col-actions-sticky">
-                    <div class="est-sticky-actions-cell">
-                        <button type="button" class="est-action-icon-btn est-btn-add" data-add-item="${esc(group.id)}" title="Create Item"><i class="fas fa-plus"></i></button>
-                        <button type="button" class="est-action-icon-btn est-btn-more" data-group-menu-btn="${esc(group.id)}" title="More options"><i class="fas fa-ellipsis-vertical"></i></button>
-                    </div>
-                </td>
-            </tr>`);
+                const groupSelectableItems = visible;
+                const groupSelectedCount = groupSelectableItems.filter(it => ui.selected.has(String(it.id)) || ui.selected.has(it.id)).length;
+                const isGroupChecked = groupSelectableItems.length > 0 && groupSelectedCount === groupSelectableItems.length;
+                const isGroupIndeterminate = groupSelectedCount > 0 && groupSelectedCount < groupSelectableItems.length;
 
-            if (!group.expanded) return;
-            visible.forEach(item => {
-                const calc = calculatedByItem.get(String(item.id)) || Calc.calculateItem(item, current().settings);
-                html.push(renderItemRow(item, calc, activeColumns, totalSummaryCost));
-                if (!isAssemblyItem(item) || !ui.expandedAssemblies.has(String(item.id))) return;
-                const directChildren = getItemChildren(item);
-                const matchingChildIds = query ? new Set(directChildren.filter(child => itemMatchesQuery(child, query)).map(child => String(child.id))) : null;
-                const childrenToRender = (calc.childRows && calc.childRows.length > 0)
-                    ? calc.childRows
-                    : directChildren.map(child => ({
-                        item: child,
-                        calc: Calc.calculateItem(child, current().settings)
-                    }));
-                if (childrenToRender.length === 0) {
-                    html.push(`<tr class="est-item-row est-assembly-component-row" data-parent-assembly-id="${esc(item.id)}">
-                        <td class="col-check"><div class="est-col-check-cell"></div></td>
-                        <td class="col-cost-item">
-                            <div class="est-item-cell-singleline is-component">
-                                <span class="est-assembly-branch-line" aria-hidden="true">&#8627;</span>
-                                <span class="est-assembly-empty-note">No components defined in this assembly</span>
-                            </div>
-                        </td>
-                        ${activeColumns.map(() => `<td></td>`).join('')}
-                        <td class="col-actions-sticky"></td>
-                    </tr>`);
-                } else {
-                    childrenToRender.forEach((childRow, index) => {
-                        const sourceChild = findDirectAssemblyChild(item, childRow.item, index) || childRow.item;
-                        if (matchingChildIds && !itemMatchesQuery(item, query) && sourceChild && !matchingChildIds.has(String(sourceChild.id))) return;
-                        html.push(renderItemRow(childRow.item, childRow.calc, activeColumns, totalSummaryCost, { component: true, parent: item, sourceChild, index }));
-                    });
+                yield `<tr class="est-group-row" data-group-id="${esc(group.id)}">
+                    <td class="col-check">
+                        <div class="est-col-check-cell">
+                            <input type="checkbox" data-group-check="${esc(group.id)}" ${isGroupChecked ? 'checked' : ''} ${isGroupIndeterminate ? 'data-indeterminate="true"' : ''} aria-label="Select group">
+                        </div>
+                    </td>
+                    <td class="col-cost-item">
+                        <div class="est-group-header-cell">
+                            <button type="button" class="est-group-toggle-btn" data-toggle-group="${esc(group.id)}"><i class="fas fa-chevron-${group.expanded ? 'down' : 'right'}"></i></button>
+                            <input class="est-group-name-input" data-group-name="${esc(group.id)}" value="${esc(group.name)}">
+                        </div>
+                    </td>
+                    ${activeColumns.map(col => {
+                    if (col.id === 'budget_code') {
+                        const bCode = group.costCode || '16-1...';
+                        return `<td><span class="est-budget-code-pill">${esc(bCode)} <span class="est-budget-code-clear">âœ•</span></span></td>`;
+                    }
+                    if (col.id === 'quantity') {
+                        return `<td class="text-right"><span class="est-group-item-count">${visible.length} x</span></td>`;
+                    }
+                    if (col.id === 'subtotal_item_cost') {
+                        return `<td class="text-right est-money est-group-subtotal" data-live-group-subtotal="${esc(group.id)}">${number(groupSubtotalCost, 2)}</td>`;
+                    }
+                    if (col.id === 'labor_margin') {
+                        const gMargin = Number(estimate.settings?.globalLaborMargin ?? 34.6);
+                        return `<td class="text-right est-group-labor-margin" data-live-group-labor-margin="${esc(group.id)}">${gMargin.toFixed(1)}%</td>`;
+                    }
+                    return `<td></td>`;
+                }).join('')}
+                    <td class="col-actions-sticky">
+                        <div class="est-sticky-actions-cell">
+                            <button type="button" class="est-action-icon-btn est-btn-add" data-add-item="${esc(group.id)}" title="Create Item"><i class="fas fa-plus"></i></button>
+                            <button type="button" class="est-action-icon-btn est-btn-more" data-group-menu-btn="${esc(group.id)}" title="More options"><i class="fas fa-ellipsis-vertical"></i></button>
+                        </div>
+                    </td>
+                </tr>`;
+
+                if (!group.expanded) continue;
+                for (const item of visible) {
+                    const calc = calculatedByItem.get(String(item.id)) || Calc.calculateItem(item, estimate.settings);
+                    yield renderItemRow(item, calc, activeColumns, totalSummaryCost);
+                    if (!isAssemblyItem(item) || !ui.expandedAssemblies.has(String(item.id))) continue;
+                    const directChildren = getItemChildren(item);
+                    const matchingChildIds = query && !itemMatchesQuery(item, query) ? new Set() : null;
+                    if (matchingChildIds) {
+                        for (const child of directChildren) {
+                            if (itemMatchesQuery(child, query)) matchingChildIds.add(String(child.id));
+                            yield null;
+                        }
+                    }
+                    const hasCalculatedChildren = Boolean(calc.childRows?.length);
+                    const childrenToRender = hasCalculatedChildren ? calc.childRows : directChildren;
+                    if (childrenToRender.length === 0) {
+                        yield `<tr class="est-item-row est-assembly-component-row" data-parent-assembly-id="${esc(item.id)}">
+                            <td class="col-check"><div class="est-col-check-cell"></div></td>
+                            <td class="col-cost-item">
+                                <div class="est-item-cell-singleline is-component">
+                                    <span class="est-assembly-branch-line" aria-hidden="true">&#8627;</span>
+                                    <span class="est-assembly-empty-note">No components defined in this assembly</span>
+                                </div>
+                            </td>
+                            ${activeColumns.map(() => `<td></td>`).join('')}
+                            <td class="col-actions-sticky"></td>
+                        </tr>`;
+                    } else {
+                        for (const [index, child] of childrenToRender.entries()) {
+                            const childItem = hasCalculatedChildren ? child.item : child;
+                            const sourceChild = findDirectAssemblyChild(item, childItem, index) || childItem;
+                            if (matchingChildIds && sourceChild && !matchingChildIds.has(String(sourceChild.id))) {
+                                yield null;
+                                continue;
+                            }
+                            const childCalc = hasCalculatedChildren ? child.calc : Calc.calculateItem(childItem, estimate.settings);
+                            yield renderItemRow(childItem, childCalc, activeColumns, totalSummaryCost, { component: true, parent: item, sourceChild, index });
+                        }
+                    }
                 }
-            });
-        });
+            }
+        }
 
         renderEstimatingRows(
             body,
-            html,
+            tableRows(),
+            candidateCount,
             `<tr><td colspan="${activeColumns.length + 3}" class="est-empty">No estimate items. Create a group or add items in Takeoff.</td></tr>`,
-            renderGeneration
+            isCurrent
         );
 
         const deleteButton = root.querySelector('[data-est-action="delete-selected"]');
@@ -5036,6 +5088,10 @@
                 event.target.value = num.toFixed(2);
             }
         }
+        if (estimatingTableEstimate && estimatingTableEstimate !== current()) {
+            // Wait for the input commit and the next focus target before replacing rows.
+            setTimeout(refreshReplacedEstimatingTable, 0);
+        }
     });
 
     function updateMarkup(target) {
@@ -6433,7 +6489,7 @@
                     }
                     ui.message = 'Estimate created';
                     renderStatus();
-                    if (mode === 'all' && createdEstimate) {
+                    if (mode === 'all' && createdEstimate && String(state.activeEstimateId) === String(createdEstimate.id)) {
                         window.dispatchEvent(new CustomEvent('takeoff:active-estimate-changed', {
                             detail: { projectId: String(projectId || ''), estimateId: createdEstimate.id, cloned: true }
                         }));
@@ -6510,8 +6566,12 @@
 
     function selectEstimate(estimateId) {
         const prevActiveId = String(state.activeEstimateId || '');
-        if (prevActiveId === String(estimateId)) return true;
-        if (window.canChangeTakeoffDrawing?.() === false) return false;
+        if (prevActiveId === String(estimateId)) {
+            window.cancelTakeoffNavigation?.();
+            return true;
+        }
+        if (window.deferTakeoffNavigation?.(() => selectEstimate(estimateId))
+            || (!window.deferTakeoffNavigation && window.canChangeTakeoffDrawing?.() === false)) return false;
         const selected = Workspace.selectEstimate(state, estimateId);
         if (!selected) return false;
         const generation = ++estimateSwitchGeneration;
@@ -6653,7 +6713,7 @@
     });
     window.addEventListener('takeoff:active-estimate-changed', event => {
         if (event.detail?.projectId && String(event.detail.projectId) !== String(projectId)) return;
-        if (event.detail?.source === 'estimating') return;
+        if (event.detail?.source === 'estimating' || event.detail?.cloned) return;
         if (String(state.activeEstimateId || '') === String(event.detail?.estimateId || '')) return;
         selectEstimate(event.detail?.estimateId);
     });

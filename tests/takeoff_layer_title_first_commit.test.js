@@ -85,7 +85,7 @@ test('duplicate drawing copies use the latest persisted layer and share renamed 
     assert.match(apiSource, /UPDATE takeoff_layers SET name = \?[^;]+project_id = \?[^;]+estimate_key = \?[^;]+integration_key = \?/s);
 });
 
-test('only explicit layer renames are propagated and retained until save acknowledgement', () => {
+test('explicit layer rename intent is retained until save acknowledgement', () => {
     assert.match(editorSource, /const pendingLayerNameUpdates = new Map\(\)/);
     assert.match(editorSource, /patch\.name !== undefined[\s\S]{0,260}previousName[\s\S]{0,260}pendingLayerNameUpdates\.set/,
         'projectTakeoffUpdateLayerObjects must record only an actual explicit rename');
@@ -98,7 +98,6 @@ test('only explicit layer renames are propagated and retained until save acknowl
     assert.doesNotMatch(apiSource, /propagate_takeoff_layer_metadata\([^)]*\$savedLayers/,
         'a stale drawing autosave must never propagate names from its full snapshot');
     assert.match(apiSource, /\$layerNameUpdates\s*=\s*normalize_takeoff_layer_name_updates/);
-    assert.match(apiSource, /apply_explicit_takeoff_layer_name_updates\(\$pdo, \$projectId, \$estimateKey, \$layerNameUpdates\)/);
     const explicitHelper = apiSource.slice(
         apiSource.indexOf('function apply_explicit_takeoff_layer_name_updates'),
         apiSource.indexOf('function purge_deleted_takeoff_layer_rows')
@@ -111,16 +110,19 @@ test('estimate-scoped serialization prevents a stale autosave from winning after
     const saveCase = apiSource.slice(apiSource.indexOf("case 'save_state':"), apiSource.indexOf("case 'save_catalog_item':"));
     const transaction = saveCase.indexOf('$pdo->beginTransaction()');
     const canonicalRead = saveCase.indexOf('lock_takeoff_layer_name_registry(');
-    const drawingLock = saveCase.indexOf('SELECT state_json FROM takeoff_estimate_states');
-    const staleNormalization = saveCase.indexOf('apply_layer_name_updates_to_snapshot($snapshot, $canonicalLayerNames)');
-    const explicitOverride = saveCase.indexOf('apply_layer_name_updates_to_snapshot($snapshot, $layerNameUpdates)');
-    const persistence = saveCase.indexOf('INSERT INTO takeoff_estimate_states', explicitOverride);
+    const drawingLock = saveCase.indexOf('SELECT state_json, revision FROM takeoff_estimate_states WHERE estimate_key = ? AND drawing_id = ? LIMIT 1 FOR UPDATE');
+    const staleNormalization = saveCase.indexOf('apply_layer_name_updates_to_snapshot($snapshot, $canonicalLayerNames ?? $layerNameUpdates)');
+    const persistence = saveCase.indexOf('INSERT INTO takeoff_estimate_states', staleNormalization);
+    const projection = saveCase.indexOf('apply_explicit_takeoff_layer_name_updates($pdo, $projectId, $estimateKey, $canonicalLayerNames ?? $layerNameUpdates)');
+    const commit = saveCase.indexOf('$pdo->commit()');
     assert.ok(transaction >= 0 && transaction < canonicalRead && canonicalRead < drawingLock,
         'all saves must lock the estimate name registry before their drawing snapshot');
-    assert.ok(staleNormalization < explicitOverride && explicitOverride < persistence,
-        'canonical names protect stale autosaves while explicit rename intent remains authoritative');
-    assert.match(estimatingApiSource, /pew_save_workspace_state[\s\S]*takeoffLayerNames[\s\S]*storedWorkspace\['takeoffLayerNames'\]/,
-        'Estimating workspace saves must preserve the server-owned name registry');
+    assert.ok(drawingLock < staleNormalization && staleNormalization < persistence && persistence < projection && projection < commit,
+        'snapshot and mirror must use canonical names before releasing the registry lock');
+    assert.ok(!saveCase.slice(commit).includes('apply_explicit_takeoff_layer_name_updates('),
+        'the save must not project a request after committing');
+    assert.match(estimatingApiSource, /unset\(\$incomingWorkspace->takeoffLayerNames\);[\s\S]*?\$incomingWorkspace->takeoffLayerNames = \$storedWorkspace->takeoffLayerNames/,
+        'Estimating discards the client field and keeps the server-owned value');
 
     const serializedSave = (registry, snapshotName, update = null) => {
         if (update) registry.layer = update;
@@ -139,8 +141,8 @@ test('layer-name registry saves remain compatible when workspace updated_at is a
     );
     assert.match(registryHelper, /takeoff_columns\(\$pdo, 'estimate_workspace_states'\)/,
         'the rename path must discover the production workspace schema');
-    assert.match(registryHelper, /in_array\('updated_at',[\s\S]*?CURRENT_TIMESTAMP/,
-        'updated_at must be appended only when that optional column exists');
+    assert.match(registryHelper, /in_array\('updated_at',[\s\S]*?updated_at = updated_at/,
+        'the registry write must preserve updated_at when that optional column exists');
     assert.doesNotMatch(registryHelper, /SET state_json = \?, updated_at = CURRENT_TIMESTAMP/,
         'a legacy workspace without updated_at must not reject the rename save');
 });

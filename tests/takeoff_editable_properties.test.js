@@ -39,7 +39,8 @@ test('measurement labels stay hidden without removing measured model values', ()
     assert.match(editor, /const label = new Konva\.Text\([\s\S]*?visible: false/);
     assert.match(editor, /lengthLabel: new Konva\.Text\([\s\S]*?visible: false/);
     assert.match(editor, /s\.labelNode\.visible\(false\)/);
-    assert.match(editor, /let segLabelText = isArea \? formatAreaLabel\(segment\.total_area\) : formatFeetLabel\(segment\.total_length\)/);
+    assert.match(editor, /const quantity = isArea \? calculateAreaQuantity\(segment\) : calculateLinearLength\(segment\)/);
+    assert.match(editor, /let segLabelText = isArea \? formatAreaLabel\(quantity\) : formatFeetLabel\(segment\.total_length\)/);
     assert.match(editor, /segment\.labelNode\.text\(segLabelText\)/);
 });
 

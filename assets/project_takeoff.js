@@ -31,29 +31,20 @@
         }
     }
 
-    window.canChangeTakeoffDrawing = () => {
-        const visible = $('tab-takeoff')?.classList.contains('active');
-        if (takeoffWindow()?.projectTakeoffCanChangeDrawing?.(visible) !== false) return true;
-        if (!visible) window.TakeoffAnnouncement?.show({
-            type: 'warning',
-            title: 'Drawing in progress',
-            message: 'Return to Takeoff and finish the drawing with Enter or double-click, or press Esc to cancel.',
-            primaryText: 'Continue',
-            force: true,
-            showDontShow: false
-        });
-        return false;
-    };
-
     const takeoffSaveCoordinator = window.TakeoffSaveCoordinator.create({
         getElement: $,
         getEditorWindow: takeoffWindow,
+        getProjectId: () => window.ProjectState?.projectId,
         getDocumentId: () => activeDrawingDoc()?.id || window.ProjectState?.selectedDocumentId,
         getEstimateId: () => activeEstimateId(),
         getPage: () => Number(drawingState?.selectedPage || 1),
         buildEditorUrl: takeoffEditorUrl,
         hasPendingDeletes: () => pendingDeletedTakeoffLayersByEstimate.size > 0
     });
+    window.canChangeTakeoffDrawing = takeoffSaveCoordinator.canChangeDrawing;
+    window.deferTakeoffNavigation = resume => !window.canChangeTakeoffDrawing()
+        || takeoffSaveCoordinator.deferNavigation(resume, showPrepared);
+    window.cancelTakeoffNavigation = takeoffSaveCoordinator.cancelNavigation;
 
     function editorCanvas() {
         const win = takeoffWindow();
@@ -191,6 +182,7 @@
         let loadedEstimate = '';
         try { loadedEstimate = new URL(frame.getAttribute('src') || '', window.location.href).searchParams.get('estimate_key') || ''; } catch (_) { }
         if (!forceReload && loadedEstimate === String(estimateId)) return false;
+        if (window.deferTakeoffNavigation(() => ensureEditorEstimate(estimateId, forceReload))) return true;
         const requestedEstimateId = String(estimateId);
         const preservedPage = Math.max(1, Number(drawingState?.selectedPage || 1));
         if (preservedPage > 1) drawingState.pendingPageJump = preservedPage;
@@ -217,11 +209,12 @@
     }
 
     function updateZoomUi(percent) {
-        const nextPercent = Math.max(25, Math.min(400, Number(percent || 100)));
-        const percentText = `${Math.round(nextPercent)}%`;
+        const nextPercent = Math.round(Number(percent ?? 100));
+        if (!Number.isFinite(nextPercent) || nextPercent < 0) return;
+        const percentText = `${nextPercent}%`;
         const slider = $('takeoffZoomSlider');
         const label = $('takeoffZoomPercent');
-        if (slider) slider.value = String(Math.round(nextPercent));
+        if (slider) slider.value = String(Math.max(25, Math.min(400, nextPercent)));
         if (label) label.textContent = percentText;
         const win = takeoffWindow();
         const embeddedZoom = win?.document?.getElementById('zoom-disp');
@@ -2256,8 +2249,13 @@
     }
 
     function activateEstimate(estimateId) {
-        if (String(takeoffState.activeEstimateId) === String(estimateId)) return;
-        if (!window.canChangeTakeoffDrawing()) return;
+        if (String(takeoffState.activeEstimateId) === String(estimateId)) {
+            window.cancelTakeoffNavigation();
+            return;
+        }
+        const state = loadEstimatingStateForSync();
+        if (!state?.estimates?.some(estimate => String(estimate.id) === String(estimateId))) return;
+        if (window.deferTakeoffNavigation(() => activateEstimate(estimateId))) return;
         takeoffState.activeEstimateId = String(estimateId);
 
         const tree = $('takeoffItemsTree');
@@ -2270,8 +2268,6 @@
             `;
         }
 
-        const state = loadEstimatingStateForSync();
-        if (!state || !Array.isArray(state.estimates) || !state.estimates.some(estimate => String(estimate.id) === String(estimateId))) return;
         window.dispatchEvent(new CustomEvent('takeoff:active-estimate-changed', { detail: { projectId: String(window.ProjectState?.projectId || ''), estimateId } }));
     }
 
@@ -2574,8 +2570,10 @@
                 estimateId, links: pendingLinks
             }
         }));
-        const editorReloading = ensureEditorEstimate(estimateId);
-        if (!detail.skipCanvasResync && !editorReloading) syncAllLayersToCanvas({ suppressEstimatingSync: true });
+        const editorReloading = isCurrentActiveEstimate && ensureEditorEstimate(estimateId);
+        if (isCurrentActiveEstimate && !detail.skipCanvasResync && !editorReloading) {
+            syncAllLayersToCanvas({ suppressEstimatingSync: true });
+        }
         if (!detail.skipCanvasResync || didMutateGroupMeta || nextOrderSignature !== previousOrderSignature) {
             renderTakeoffPanel();
         } else {
@@ -2863,6 +2861,9 @@
     }
 
     function syncAllLayersToCanvas(options = {}) {
+        const editor = takeoffWindow();
+        if (editor?.__projectTakeoffEstimateKey !== activeEstimateId()
+            || Number(editor?.takeoffGetDocumentInfo?.()?.fileId) !== Number(activeDrawingDoc()?.id || window.ProjectState?.selectedDocumentId)) return;
         const payload = allLayers().filter(layer => layerBelongsToEstimate(layer)).map(layerCanvasPayload);
         const snapshot = callEditor('projectTakeoffSyncLayers', payload);
         if (snapshot) syncTakeoffFromCanvasSnapshot(snapshot, options);
@@ -9215,27 +9216,35 @@
     window.showTakeoffCanvasLoader = showTakeoffCanvasLoader;
     window.hideTakeoffCanvasLoader = hideTakeoffCanvasLoader;
 
-    function selectDrawingSheet(doc, pageNumber) {
-        if (!doc || !window.canChangeTakeoffDrawing()) return;
+    function selectDrawingSheet(doc, pageNumber, onSelected) {
+        if (!doc) return;
+        const frame = $('takeoffFrame');
+        let currentFrameId = 0;
+        try {
+            const currentUrl = new URL(frame?.getAttribute('src') || '', window.location.href);
+            currentFrameId = Number(currentUrl.searchParams.get('id') || 0);
+        } catch (e) { }
+        const changesDrawing = Number(activeDrawingDoc()?.id) !== Number(doc.id)
+            || (currentFrameId && currentFrameId !== Number(doc.id));
+        if (!changesDrawing) window.cancelTakeoffNavigation();
+        if (!window.canChangeTakeoffDrawing()
+            || (changesDrawing && window.deferTakeoffNavigation(() => selectDrawingSheet(doc, pageNumber, onSelected)))) return;
         const targetPage = Math.max(1, Number(pageNumber) || 1);
         syncProjectDocument(doc);
         drawingState.selectedPage = targetPage;
         setDrawingLabel();
         closeDrawingDropdown();
-        if (doc.source !== 'legacy_file') return;
-        const frame = $('takeoffFrame');
-        if (!frame) return;
+        if (doc.source !== 'legacy_file' || !frame) {
+            onSelected?.();
+            return;
+        }
         const nextSrc = takeoffEditorUrl(doc.id, activeEstimateId(), targetPage);
-        let currentFrameId = 0;
-        try {
-            const currentUrl = new URL(frame.getAttribute('src') || '', window.location.href);
-            currentFrameId = Number(currentUrl.searchParams.get('id') || 0);
-        } catch (e) { }
         const currentInfo = currentFrameId === Number(doc.id) ? callEditor('takeoffGetDocumentInfo') : null;
         if (currentFrameId === Number(doc.id)
             && Number(currentInfo?.pageNum || 0) === targetPage
             && !drawingState.pendingCanvasPage) {
             hideTakeoffCanvasLoader();
+            onSelected?.();
             return;
         }
         drawingState.pendingCanvasPage = targetPage;
@@ -9244,23 +9253,13 @@
         if (currentFrameId !== Number(doc.id)) {
             drawingState.pendingPageJump = targetPage;
             frame.style.display = 'block';
-            const switchFrame = async () => {
-                try {
-                    if (frame.contentWindow?.isEditorTakeoffDirty?.() && typeof frame.contentWindow?.projectTakeoffSave === 'function') {
-                        await Promise.race([
-                            Promise.resolve(frame.contentWindow.projectTakeoffSave()),
-                            new Promise(resolve => setTimeout(resolve, 1500))
-                        ]);
-                    }
-                } catch (_) { }
-                frame.src = nextSrc;
-            };
-            switchFrame();
+            frame.src = nextSrc;
         } else {
             drawingState.pendingPageJump = null;
             callEditor('takeoffJumpToPage', targetPage);
         }
         $('takeoffEmpty')?.style.setProperty('display', 'none');
+        onSelected?.();
     }
 
     function orderedDirectoryDocuments() {
@@ -9510,10 +9509,8 @@
                 if (event.source !== takeoffWindow()) return;
                 const reportedPercent = Number(event.data?.payload?.percent);
                 if (!Number.isFinite(reportedPercent)) return;
-                // Editor-originated wheel, trackpad, pinch, and fit changes only
-                // update controls here. Do not call setZoom(), which would send
-                // the same value back into the iframe and create a feedback loop.
-                updateZoomUi(Math.round(Math.max(25, Math.min(400, reportedPercent))));
+                // Reflect editor zoom without sending it back to the iframe.
+                updateZoomUi(reportedPercent);
                 return;
             }
             if (event.data?.type === 'project-takeoff-scale-changed') {
@@ -9778,14 +9775,10 @@
         renderDrawingDropdown();
     };
 
-    window.activateTakeoffDocument = function (documentId, pageNumber = 1) {
-        window.projectTakeoffRefreshDrawings(documentId);
-        const doc = drawingState.documents.find(d => Number(d.id) === Number(documentId));
-        if (doc) {
-            selectDrawingSheet(doc, pageNumber);
-        } else if (drawingState.documents[0]) {
-            selectDrawingSheet(drawingState.documents[0], pageNumber);
-        }
+    window.activateTakeoffDocument = function (documentId, pageNumber = 1, onSelected) {
+        drawingState.documents = drawingDocs();
+        const doc = drawingState.documents.find(d => Number(d.id) === Number(documentId)) || drawingState.documents[0];
+        if (doc) selectDrawingSheet(doc, pageNumber, onSelected);
     };
 
     function toggleTakeoffSidebar(forceState = null) {
@@ -10080,10 +10073,12 @@
         window.addEventListener('storage', event => {
             if (event.key === estimatingStoreKey()) renderTakeoffEstimateFooter();
         });
-        window.addEventListener('takeoff:active-estimate-changed', (event) => {
-            const prevEstId = String(takeoffState.activeEstimateId || '');
+        window.addEventListener('takeoff:active-estimate-changed', function onEstimateChanged(event) {
             const estimateId = String(event.detail?.estimateId || activeEstimateId());
             const forceReload = Boolean(event.detail?.cloned);
+            if (forceReload && (estimateId !== activeEstimateId() || takeoffSaveCoordinator.hasPendingNavigation())) return;
+            if (window.deferTakeoffNavigation(() => onEstimateChanged(event))) return;
+            const prevEstId = String(takeoffState.activeEstimateId || '');
             if (prevEstId && prevEstId !== estimateId && estimatingSyncTimer) {
                 clearTimeout(estimatingSyncTimer);
                 estimatingSyncTimer = null;
@@ -10095,6 +10090,7 @@
             clearTimeout(activeEstimateSwitchTimer);
             activeEstimateSwitchTimer = setTimeout(() => {
                 activeEstimateSwitchTimer = null;
+                if (estimateId !== activeEstimateId() || (forceReload && takeoffSaveCoordinator.hasPendingNavigation())) return;
                 ensureEstimateTakeoffWorkspace(estimateId, true);
                 ensureEditorEstimate(estimateId, forceReload);
                 renderTakeoffPanel();
