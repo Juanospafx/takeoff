@@ -414,7 +414,7 @@ function project_deep_clone(PDO $pdo, int $sourceId, int $newId): void
         if (!$inTransaction && $pdo->inTransaction()) {
             $pdo->rollBack();
         }
-        error_log('Project deep clone warning');
+        throw $e;
     }
 }
 
@@ -807,11 +807,17 @@ try {
             $project['project_number'] = null;
             $columns = array_keys($project);
             $stmt = $pdo->prepare("INSERT INTO projects (" . implode(', ', $columns) . ") VALUES (" . implode(', ', array_fill(0, count($columns), '?')) . ")");
+            $pdo->beginTransaction();
             $stmt->execute(array_values($project));
             $newId = (int)$pdo->lastInsertId();
             ProjectAccess::grantCreator($pdo, $newId, (int)$user['user_id']);
             project_deep_clone($pdo, $id, $newId);
-            project_json(['status' => 'success', 'id' => $newId, 'data' => project_payload($pdo, $user, $newId)]);
+            $payload = project_payload($pdo, $user, $newId);
+            if ((int)($payload['project']['id'] ?? 0) !== $newId) {
+                throw new RuntimeException('Could not verify the copied project');
+            }
+            $pdo->commit();
+            project_json(['status' => 'success', 'id' => $newId, 'data' => $payload]);
 
         case 'archive':
             $id = project_int($input['id'] ?? 0);
