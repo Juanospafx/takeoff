@@ -103,6 +103,13 @@ test('dashboard loads the save coordinator before project_takeoff with a filemti
     assert.match(dashboardSource, /takeoff_save_coordinator\.js\?v=<\?= filemtime/);
 });
 
+test('dashboard loads the copy controller before project_takeoff with its own filemtime key', () => {
+    const controller = dashboardSource.indexOf('takeoff_copy_controller.js');
+    const main = dashboardSource.indexOf('project_takeoff.js');
+    assert.ok(controller >= 0 && controller < main);
+    assert.match(dashboardSource, /takeoff_copy_controller\.js\?v=<\?= filemtime\(__DIR__ \. '\/\.\.\/assets\/takeoff_copy_controller\.js'\)/);
+});
+
 test('main file keeps thin compatibility wrappers and grouped dependency injection', () => {
     assert.match(projectSource, /window\.TakeoffViewerController\.create\(\{[\s\S]*state:\s*\{[\s\S]*actions:\s*\{/);
     assert.match(projectSource, /window\.TakeoffScaleController\.create\(\{[\s\S]*dom:\s*\{[\s\S]*actions:\s*\{/);

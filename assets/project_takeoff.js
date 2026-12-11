@@ -6738,200 +6738,32 @@
         return true;
     }
 
-    async function copyLayersToDrawingAndEstimate({
-        layerIds,
-        targetEstimateId,
-        targetDrawingId = 0,
-        targetPage = 1,
-        targetGroupChoice = '__same__',
-        copyShapes = true
-    }) {
-        const srcEstId = activeEstimateId();
-        const dstEstId = String(targetEstimateId || srcEstId);
-        const dstDrawingId = Number(targetDrawingId || 0);
-        const dstPage = Math.max(1, Number(targetPage || 1));
-        const sourceLayers = layerIds.map(id => findLayer(id)).filter(l => l && layerBelongsToEstimate(l, srcEstId));
-        if (!sourceLayers.length) return false;
+    function copyLayersToDrawingAndEstimate(options, intent) {
+        return window.TakeoffCopyController.copy(options, {
+            findLayer, layerBelongsToEstimate, findGroup, groupBelongsToEstimate, takeoffWindow, makeId, copyAssemblyContextOntoLayer,
+            insertCopiedLayerAfterSource, layerCanvasPayload, groups: () => takeoffState.groups,
+            publish: publishDrawingCopies
+        }, intent);
+    }
 
+    function publishDrawingCopies(copies, savedLayers, { srcEstId, srcDocId, dstEstId, dstDrawingId, dstPage }) {
         pushTakeoffHistory('copy-layers-drawing-estimate');
-        const createdLayers = [];
-        const srcDocId = Number(activeDrawingDoc()?.id || 0);
-
-        if (copyShapes && dstDrawingId > 0 && srcDocId > 0) {
-            try {
-                if (typeof takeoffWindow()?.projectTakeoffSave === 'function') {
-                    await takeoffWindow().projectTakeoffSave();
-                }
-            } catch (_) { }
-        }
-
-        const findOrCreateTargetGroup = (sourceLayer) => {
-            if (targetGroupChoice && targetGroupChoice !== '__same__') {
-                const chosen = findGroupExact(targetGroupChoice);
-                if (chosen && groupBelongsToEstimate(chosen, dstEstId)) return chosen;
+        const createdLayers = copies.map(({ targetGroup, srcLayer, newLayer }) => {
+            let group = takeoffState.groups.find(entry => String(entry.id) === String(targetGroup.id)
+                && groupBelongsToEstimate(entry, dstEstId));
+            if (!group) {
+                group = { ...targetGroup, layers: [] };
+                takeoffState.groups.push(group);
             }
-            const srcGroup = findGroup(sourceLayer.groupId);
-            const wantedName = srcGroup?.name || sourceLayer.groupName || 'Project Takeoff';
-            let existing = takeoffState.groups.find(g => groupBelongsToEstimate(g, dstEstId)
-                && String(g.name || '').trim().toLowerCase() === wantedName.trim().toLowerCase());
-            if (!existing) {
-                const gid = makeId('grp');
-                existing = {
-                    id: gid,
-                    estimatingGroupId: `takeoff_group_${gid}`,
-                    estimateId: dstEstId,
-                    name: wantedName,
-                    isExpanded: true,
-                    isDefault: false,
-                    layers: []
-                };
-                takeoffState.groups.push(existing);
-            }
-            return existing;
-        };
-
-        let srcServerState = null;
-        let dstServerState = null;
-        if (dstDrawingId > 0) {
-            if (copyShapes && srcDocId > 0) {
-                try {
-                    const rSrc = await fetch(`../api/takeoff.php?action=state&drawing_id=${encodeURIComponent(srcDocId)}&estimate_key=${encodeURIComponent(srcEstId)}&inherit_legacy=1`);
-                    const jSrc = await rSrc.json();
-                    if (jSrc?.status === 'success' && jSrc.data) srcServerState = jSrc.data;
-                } catch (_) { }
-            }
-            try {
-                const rDst = await fetch(`../api/takeoff.php?action=state&drawing_id=${encodeURIComponent(dstDrawingId)}&estimate_key=${encodeURIComponent(dstEstId)}&inherit_legacy=1`);
-                const jDst = await rDst.json();
-                if (jDst?.status === 'success' && jDst.data) dstServerState = jDst.data;
-            } catch (_) { }
-        }
-
-        const dstLayers = Array.isArray(dstServerState?.layers) ? [...dstServerState.layers] : [];
-        const dstMarkers = Array.isArray(dstServerState?.markers) ? [...dstServerState.markers] : [];
-        const dstSegments = Array.isArray(dstServerState?.segments) ? [...dstServerState.segments] : [];
-
-        sourceLayers.forEach(srcLayer => {
-            const targetGroup = findOrCreateTargetGroup(srcLayer);
-            const newId = makeId('layer');
-            const srcKeys = new Set([
-                String(srcLayer.id || ''),
-                String(srcLayer.client_uid || ''),
-                String(srcLayer.integration_key || ''),
-                String(srcLayer.metadata_json?.project_layer_id || '')
-            ].filter(Boolean));
-            const srcQty = Number(srcLayer.quantity || 0);
-
-            let copiedMarkersForLayer = [];
-            let copiedSegmentsForLayer = [];
-            if (copyShapes && srcServerState) {
-                copiedMarkersForLayer = (srcServerState.markers || [])
-                    .filter(m => srcKeys.has(String(m.layer_client_uid || m.layer_id || '')))
-                    .map(m => {
-                        const cloneM = JSON.parse(JSON.stringify(m));
-                        cloneM.client_uid = makeId('m');
-                        cloneM.id = undefined;
-                        cloneM.layer_client_uid = newId;
-                        cloneM.page_number = dstPage;
-                        cloneM.document_id = String(dstDrawingId);
-                        return cloneM;
-                    });
-                copiedSegmentsForLayer = (srcServerState.segments || [])
-                    .filter(s => srcKeys.has(String(s.layer_client_uid || s.layer_id || '')))
-                    .map(s => {
-                        const cloneS = JSON.parse(JSON.stringify(s));
-                        cloneS.client_uid = makeId('seg');
-                        cloneS.id = undefined;
-                        cloneS.layer_client_uid = newId;
-                        cloneS.page_number = dstPage;
-                        cloneS.document_id = String(dstDrawingId);
-                        return cloneS;
-                    });
-            }
-
-            const hasCopiedCanvasGeometry = copiedMarkersForLayer.length > 0 || copiedSegmentsForLayer.length > 0;
-            const baseQtyToPersist = hasCopiedCanvasGeometry ? Number(srcLayer.baseQuantity || 0) : srcQty;
-
-            const existingColors = (targetGroup.layers || []).map(item => item.color);
-            const isSameGroupAndEst = dstEstId === srcEstId && String(targetGroup.id) === String(srcLayer.groupId);
-            const copyName = isSameGroupAndEst ? `${srcLayer.name} Copy` : srcLayer.name;
-
-            const clonedMeta = JSON.parse(JSON.stringify(srcLayer.metadata_json || {}));
-            delete clonedMeta.estimating_item_id;
-            clonedMeta.project_layer_id = newId;
-            clonedMeta.base_quantity = baseQtyToPersist;
-            clonedMeta.estimate_id = dstEstId;
-            clonedMeta.estimating_group_id = targetGroup.estimatingGroupId || `takeoff_group_${targetGroup.id}`;
-
-            const newLayer = {
-                ...JSON.parse(JSON.stringify(srcLayer)),
-                id: newId,
-                client_uid: newId,
-                integration_key: newId,
-                groupId: targetGroup.id,
-                groupName: targetGroup.name,
-                estimateId: dstEstId,
-                estimatingGroupId: clonedMeta.estimating_group_id,
-                name: copyName,
-                color: isSameGroupAndEst ? window.TakeoffColorPalette.duplicateColor(srcLayer.color, existingColors) : srcLayer.color,
-                quantity: srcQty,
-                baseQuantity: baseQtyToPersist,
-                shapes: [],
-                takeoffObjects: [],
-                metadata: { ...(JSON.parse(JSON.stringify(srcLayer.metadata || {}))), project_layer_id: newId, base_quantity: baseQtyToPersist },
-                metadata_json: clonedMeta
-            };
-            delete newLayer.estimatingItemId;
-            copyAssemblyContextOntoLayer(srcLayer, newLayer, srcEstId);
-            insertCopiedLayerAfterSource(targetGroup, srcLayer, newLayer);
-            createdLayers.push(newLayer);
-
-            if (dstDrawingId > 0) {
-                const payloadLayer = {
-                    ...layerCanvasPayload(newLayer),
-                    client_uid: newId,
-                    integration_key: newId,
-                    page_number: dstPage,
-                    seed_quantity: baseQtyToPersist,
-                    quantity: srcQty,
-                    group_name: targetGroup.name,
-                    metadata_json: clonedMeta
-                };
-                dstLayers.push(payloadLayer);
-                dstMarkers.push(...copiedMarkersForLayer);
-                dstSegments.push(...copiedSegmentsForLayer);
-            }
+            const saved = savedLayers?.get(newLayer.id);
+            if (saved) newLayer.quantity = Number(saved.quantity);
+            insertCopiedLayerAfterSource(group, srcLayer, newLayer);
+            return newLayer;
         });
-
-        if (dstDrawingId > 0) {
-            try {
-                await fetch('../api/takeoff.php', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        action: 'save_state',
-                        drawing_id: dstDrawingId,
-                        project_id: Number(window.ProjectState?.projectId || 0),
-                        estimate_key: dstEstId,
-                        layers: dstLayers,
-                        markers: dstMarkers,
-                        segments: dstSegments,
-                        dirty_page_numbers: [dstPage]
-                    })
-                });
-            } catch (err) {
-                console.warn('Could not save copied drawing state:', err);
-            }
-            if (dstDrawingId === srcDocId && dstEstId === srcEstId) {
-                const frame = $('takeoffFrame');
-                if (frame?.contentWindow?.location) {
-                    syncAllLayersToCanvas({ immediate: true, suppressEstimatingSync: true });
-                }
-            }
-        }
-
         if (dstEstId === srcEstId) {
-            syncAllLayersToCanvas({ immediate: true, suppressEstimatingSync: true });
+            if (!dstDrawingId || dstDrawingId === srcDocId) {
+                syncAllLayersToCanvas({ immediate: true, suppressEstimatingSync: true });
+            }
             saveTakeoffState();
             renderTakeoffPanel();
             updateSubheadSelectedItem();
@@ -6950,7 +6782,6 @@
         showPrepared(createdLayers.length === 1
             ? `Copied "${createdLayers[0].name}" (${createdLayers[0].quantity} ${createdLayers[0].uom}) to ${whereText}.`
             : `Copied ${createdLayers.length} items to ${whereText}.`);
-        return true;
     }
 
     function openCopyLayersModal(layerIds) {
@@ -7095,6 +6926,7 @@
 
         modeCards.forEach(card => {
             card.addEventListener('click', () => {
+                if (optionsLocked()) return;
                 selectedMode = card.dataset.tkCopyMode;
                 modeCards.forEach(c => c.classList.toggle('active', c === card));
                 if (groupPane) groupPane.hidden = selectedMode !== 'group';
@@ -7109,16 +6941,42 @@
             }
         };
         const cleanup = () => {
+            if (optionsLocked()) return;
             document.removeEventListener('keydown', closeOnEsc, true);
-            closeTakeoffActionModal();
+            if (portal.isConnected) closeTakeoffActionModal();
         };
         document.addEventListener('keydown', closeOnEsc, true);
         portal.addEventListener('click', (e) => { if (e.target === portal) cleanup(); });
         portal.querySelectorAll('[data-tk-modal-close]').forEach(b => b.addEventListener('click', cleanup));
 
         const submitBtn = portal.querySelector('#tkCopySubmitBtn');
+        const projectId = Number(window.ProjectState?.projectId || 0);
+        const srcDocId = Number(currentDoc?.id || 0);
+        const copyIntent = {
+            drafts: new Map(), projectId, srcDocId, srcEstId: estId, uncertain: false,
+            assertContext() {
+                if (!portal.isConnected || Number(window.ProjectState?.projectId || 0) !== projectId
+                    || activeEstimateId() !== estId || Number(activeDrawingDoc()?.id || 0) !== srcDocId) {
+                    throw new Error('The source context changed. Check the destination before making another copy.');
+                }
+            }
+        };
+        const optionControls = [...portal.querySelectorAll('input, select, [data-tk-copy-mode]')];
+        let enabledOptions = [];
+        const optionsLocked = () => submitBtn?.disabled || copyIntent.uncertain;
+        const lockOptions = () => {
+            if (enabledOptions.length) return;
+            enabledOptions = optionControls.filter(option => !option.disabled);
+            enabledOptions.forEach(option => { option.disabled = true; });
+        };
+        const unlockOptions = () => {
+            enabledOptions.forEach(option => { option.disabled = false; });
+            enabledOptions = [];
+        };
         submitBtn?.addEventListener('click', async () => {
+            if (submitBtn.disabled) return;
             submitBtn.disabled = true;
+            lockOptions();
             try {
                 if (selectedMode === 'group') {
                     await copyLayersToGroup({
@@ -7127,18 +6985,23 @@
                         includeQuantity: Boolean(portal.querySelector('#tkCopyGroupIncludeQty')?.checked)
                     });
                 } else {
-                    await copyLayersToDrawingAndEstimate({
+                    const copied = await copyLayersToDrawingAndEstimate({
                         layerIds: layers.map(l => l.id),
                         targetEstimateId: estSelect?.value || estId,
                         targetDrawingId: Number(drawingSelect?.value || 0),
                         targetPage: Number(pageInput?.value || 1),
                         targetGroupChoice: destGroupSelect?.value || '__same__',
                         copyShapes: Boolean(shapesCheck?.checked)
-                    });
+                    }, copyIntent);
+                    if (!copied) return;
                 }
+                submitBtn.disabled = false;
                 cleanup();
+            } catch (error) {
+                showPrepared(error.message || 'Could not copy the selected items.');
             } finally {
                 if (submitBtn.isConnected) submitBtn.disabled = false;
+                if (!copyIntent.uncertain) unlockOptions();
             }
         });
     }
