@@ -27,7 +27,8 @@ if (($argv[1] ?? '') === '--session') {
     $start = strpos($endpoint, 'const MAX_DOCUMENT_BYTES');
     if ($start === false) throw new RuntimeException('Could not locate endpoint entry point');
     register_shutdown_function(static fn() => fwrite(STDERR, '\nHTTP ' . (http_response_code() ?: 200) . "\n"));
-    eval(substr($endpoint, $start));
+
+    eval(str_replace('__DIR__', var_export(realpath(__DIR__ . '/../api'), true), substr($endpoint, $start)));
     exit;
 }
 

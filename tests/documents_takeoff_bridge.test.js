@@ -5,6 +5,7 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '..');
 const overview = fs.readFileSync(path.join(root, 'assets', 'project_overview.js'), 'utf8');
 const api = fs.readFileSync(path.join(root, 'api', 'project_document_takeoff.php'), 'utf8');
+const identity = fs.readFileSync(path.join(root, 'core', 'files', 'takeoff_drawing_identity.php'), 'utf8');
 const page = fs.readFileSync(path.join(root, 'pages', 'project_dashboard.php'), 'utf8');
 
 test('Start Takeoff resolves project_documents to the files identity consumed by editor.php', () => {
@@ -17,7 +18,7 @@ test('Start Takeoff resolves project_documents to the files identity consumed by
 
 test('bridge is project-scoped, idempotent and reuses the physical PDF', () => {
     assert.match(api, /FROM project_documents WHERE id=\? AND project_id=\?/);
-    assert.match(api, /FROM files WHERE project_id=\?'[\s\S]*takeoff_active_clause\(\$fileColumns\)[\s\S]*AND \(filepath=\? OR filepath=\?\)/);
+    assert.match(identity, /FROM files WHERE project_id=\?'[\s\S]*takeoff_active_clause\(\$fileColumns\)[\s\S]*AND \(filepath=\? OR filepath=\?\)/);
     assert.match(api, /if \(!\$file\)[\s\S]*INSERT INTO files/);
     assert.match(api, /JSON_UNESCAPED_SLASHES/);
     assert.match(page, /project_overview\.js\?v=<\?=\s*filemtime\(__DIR__\s*\.\s*'\/\.\.\/assets\/project_overview\.js'\)\s*\?>/);

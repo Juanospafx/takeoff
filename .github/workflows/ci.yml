@@ -60,6 +60,7 @@ jobs:
           node tests/takeoff_layer_modal_controller.test.js
           node tests/takeoff_viewer_scale_controller.test.js
           node --test tests/takeoff_copy_persistence.test.js
+          node --test tests/takeoff_document_link.test.js
           node tests/takeoff_layer_title_first_commit.test.js
           node tests/takeoff_modal_source_fidelity.test.js
           node tests/takeoff_editable_properties.test.js

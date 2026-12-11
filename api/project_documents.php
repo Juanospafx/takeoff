@@ -160,7 +160,11 @@ if ($action === 'start_takeoff') {
     pdoc_storage_path($pdo, $projectId, $documentId, $source);
     pdoc_json(array('ok' => true, 'success' => true, 'document' => $document, 'takeoff' => array(
         'project_id' => $projectId, 'document_id' => $documentId, 'source' => $source,
-        'tab' => 'takeoff', 'url' => '../pages/project_dashboard.php?id=' . $projectId . '&tab=takeoff&document_id=' . $documentId
+        'tab' => 'takeoff', 'url' => '../pages/project_dashboard.php?' . http_build_query(
+            ['id' => $projectId, 'tab' => 'takeoff'] + ($source === 'legacy_file'
+                ? ['file_id' => $documentId]
+                : ['source' => 'project_document', 'document_id' => $documentId])
+        )
     )));
 }
 

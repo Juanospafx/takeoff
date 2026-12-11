@@ -59,6 +59,9 @@ $clientAuthMetadata['canWrite'] = $canWrite;
 $clientAuthMetadata['readOnly'] = !$canWrite;
 $activeTab = $_GET['tab'] ?? 'overview';
 $selectedDocumentId = (int) ($_GET['file_id'] ?? $_GET['document_id'] ?? 0);
+$takeoffLinkSource = $_GET['source'] ?? null;
+$typedTakeoffLink = $takeoffLinkSource !== null;
+$takeoffLinkPending = null;
 
 if (!function_exists('dash_table_exists')) {
     function dash_table_exists(PDO $pdo, string $table): bool
@@ -285,7 +288,57 @@ if ($projectId > 0 && dash_table_exists($pdo, 'project_documents')) {
     }
 }
 
-if ($selectedDocumentId === 0 && !empty($documents)) {
+if ($typedTakeoffLink) {
+    $selectedDocumentId = 0;
+    $requestedId = filter_var($_GET['document_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    $requestedDoc = null;
+    $message = 'The linked document was not found in this project.';
+    if ($takeoffLinkSource === 'project_document' && $requestedId) {
+        foreach ($documents as $doc) {
+            if ($doc['source'] === 'project_document' && $doc['id'] === $requestedId) {
+                $requestedDoc = $doc;
+                break;
+            }
+        }
+        if ($requestedDoc) {
+            require_once __DIR__ . '/../core/files/upload_storage.php';
+            require_once __DIR__ . '/../core/files/takeoff_drawing_identity.php';
+            try {
+                $storage = takeoff_resolve_stored_file($requestedDoc['path']);
+                if (!$storage) {
+                    $message = 'The linked drawing file is unavailable.';
+                } else {
+                    $alias = takeoff_find_drawing_alias($pdo, $projectId, $storage['storage_path']);
+                    if ($alias['status'] === 'resolved') {
+                        $aliasId = (int) $alias['file']['id'];
+                        foreach ($documents as $doc) {
+                            if ($doc['source'] === 'legacy_file' && $doc['id'] === $aliasId) {
+                                $selectedDocumentId = $aliasId;
+                                break;
+                            }
+                        }
+                        if (!$selectedDocumentId) $message = 'The linked drawing is unavailable. Reload to verify it.';
+                    } elseif ($alias['status'] === 'ambiguous') {
+                        $message = 'Multiple drawing IDs contain Takeoff work. Open the original drawing from Documents.';
+                    } else {
+                        $message = 'This document is ready to prepare. Open it from Documents and choose Start Takeoff.';
+                    }
+                }
+            } catch (Throwable $error) {
+                error_log('Takeoff document link: ' . $error->getMessage());
+                $message = 'The linked drawing could not be verified.';
+            }
+        }
+    }
+    if ($selectedDocumentId === 0) {
+        $takeoffLinkPending = [
+            'title' => $requestedDoc['filename'] ?? 'Drawing unavailable',
+            'message' => $message,
+        ];
+    }
+}
+
+if (!$typedTakeoffLink && $selectedDocumentId === 0 && !empty($documents)) {
     foreach ($documents as $doc) {
         if ($doc['source'] === 'legacy_file' && in_array($doc['extension'], ['pdf', 'png', 'jpg', 'jpeg', 'webp'], true)) {
             $selectedDocumentId = (int) $doc['id'];
@@ -836,7 +889,7 @@ foreach ($documents as $doc) {
         break;
     }
 }
-if (!$selectedDoc) {
+if (!$selectedDoc && !$typedTakeoffLink) {
     foreach ($documents as $doc) {
         if ((int) $doc['id'] === $selectedDocumentId) {
             $selectedDoc = $doc;
@@ -849,7 +902,7 @@ if (!$selectedDoc) {
 // record. A project_document can be previewed in Documents, but cannot be passed
 // to editor.php by its unrelated id. Never leave the Takeoff iframe hidden/blank:
 // fall back to the first compatible uploaded drawing for this project.
-if ($activeTab === 'takeoff' && (!$selectedDoc || $selectedDoc['source'] !== 'legacy_file')) {
+if (!$typedTakeoffLink && $activeTab === 'takeoff' && (!$selectedDoc || $selectedDoc['source'] !== 'legacy_file')) {
     foreach ($documents as $doc) {
         if ($doc['source'] === 'legacy_file' && in_array($doc['extension'], ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'heic'], true)) {
             $selectedDoc = $doc;
@@ -871,6 +924,7 @@ $state = [
     'folders' => $displayFolders,
     'selectedDocumentId' => $selectedDocumentId,
     'selectedDrawingId' => $selectedDocumentId,
+    'takeoffLinkPending' => $takeoffLinkPending,
     'takeoffGroups' => [],
     'takeoffLayers' => $takeoffLayers,
     'catalogItemMetaMap' => $catalogItemMetaMap,
@@ -1844,8 +1898,8 @@ $state = [
                                 <div id="takeoffEmpty" class="takeoff-empty pro-takeoff-empty" <?= ($selectedDoc && $selectedDoc['source'] === 'legacy_file') ? 'style="display:none;"' : '' ?>>
                                     <div>
                                         <i class="fas fa-file-pdf fa-3x mb-3"></i>
-                                        <h3>No drawing selected</h3>
-                                        <p>Upload drawings in Documents to start takeoff.</p>
+                                        <h3><?= htmlspecialchars($takeoffLinkPending['title'] ?? 'No drawing selected') ?></h3>
+                                        <p><?= htmlspecialchars($takeoffLinkPending['message'] ?? 'Upload drawings in Documents to start takeoff.') ?></p>
                                     </div>
                                 </div>
                                 <iframe id="takeoffFrame" class="takeoff-frame pro-takeoff-frame"
@@ -2490,7 +2544,11 @@ $state = [
             if (push) {
                 const url = new URL(window.location.href);
                 url.searchParams.set('tab', tab);
-                if (ProjectState.selectedDocumentId) url.searchParams.set('file_id', ProjectState.selectedDocumentId);
+                if (ProjectState.selectedDrawingId && !ProjectState.takeoffLinkPending) {
+                    url.searchParams.set('file_id', ProjectState.selectedDrawingId);
+                    url.searchParams.delete('source');
+                    url.searchParams.delete('document_id');
+                }
                 history.pushState({ ...ProjectState }, '', url.toString());
             }
             if (tab === 'documents') {
@@ -2522,7 +2580,9 @@ $state = [
                         window.projectTakeoffRefreshDrawings(ProjectState.selectedDocumentId || null);
                     }
                 }
-                let drawing = selectedDocument();
+                if (ProjectState.takeoffLinkPending) return;
+                let drawing = ProjectState.documents.find(doc => doc.source === 'legacy_file'
+                    && Number(doc.id) === Number(ProjectState.selectedDrawingId));
                 if (!drawing || drawing.source !== 'legacy_file') {
                     drawing = ProjectState.documents.find(doc => doc.source === 'legacy_file' && ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff', 'svg', 'heic'].includes(String(doc.extension || '').toLowerCase()));
                     if (drawing) {
@@ -2563,14 +2623,17 @@ $state = [
         }
 
         function selectedDocument() {
-            return ProjectState.documents.find(doc => Number(doc.id) === Number(ProjectState.selectedDocumentId));
+            return ProjectState.documents.find(doc => Number(doc.id) === Number(ProjectState.previewDocumentId ?? ProjectState.selectedDocumentId)
+                && (!ProjectState.previewDocumentSource || doc.source === ProjectState.previewDocumentSource));
         }
 
-        function selectDocument(id) {
-            ProjectState.selectedDocumentId = Number(id);
-            ProjectState.selectedDrawingId = Number(id);
+        function selectDocument(id, source) {
+            ProjectState.previewDocumentId = Number(id);
+            ProjectState.previewDocumentSource = source || null;
             const doc = selectedDocument();
-            docButtons.forEach(btn => btn.classList.toggle('active', Number(btn.dataset.docId) === Number(id)));
+            if (doc?.source === 'legacy_file') ProjectState.selectedDrawingId = Number(id);
+            docButtons.forEach(btn => btn.classList.toggle('active', Number(btn.dataset.docId) === Number(id)
+                && (!source || btn.dataset.docSource === source)));
             if (doc && previewFrame) {
                 previewFrame.src = doc.path || 'about:blank';
                 previewFrame.style.display = doc.path ? 'block' : 'none';
@@ -2582,7 +2645,7 @@ $state = [
             const doc = selectedDocument();
             if (!doc) return;
             ProjectState.selectedDocumentId = Number(doc.id);
-            ProjectState.selectedDrawingId = Number(doc.id);
+            if (doc.source === 'legacy_file') ProjectState.selectedDrawingId = Number(doc.id);
             alert('Active drawing set to: ' + doc.filename);
         }
 
@@ -2621,6 +2684,8 @@ $state = [
                 alert('Select an uploaded drawing file to open in Takeoff.');
                 return;
             }
+            ProjectState.takeoffLinkPending = null;
+            ProjectState.selectedDrawingId = ProjectState.selectedDocumentId = Number(doc.id);
             if (takeoffFrame) {
                 takeoffFrame.src = window.projectTakeoffEditorUrl
                     ? window.projectTakeoffEditorUrl(doc.id)
@@ -2653,7 +2718,7 @@ $state = [
             if ([...tabs].some(btn => btn.dataset.tab === tab)) setActiveTab(tab, false);
         });
         document.querySelectorAll('[data-action-tab]').forEach(btn => btn.addEventListener('click', () => setActiveTab(btn.dataset.actionTab)));
-        docButtons.forEach(btn => btn.addEventListener('click', () => selectDocument(btn.dataset.docId)));
+        docButtons.forEach(btn => btn.addEventListener('click', () => selectDocument(btn.dataset.docId, btn.dataset.docSource)));
         document.getElementById('openTakeoffBtn')?.addEventListener('click', openSelectedInTakeoff);
         document.getElementById('setActiveDrawingBtn')?.addEventListener('click', setActiveDrawing);
         document.getElementById('renameDocBtn')?.addEventListener('click', renameSelectedDocument);

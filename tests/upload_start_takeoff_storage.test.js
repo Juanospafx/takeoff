@@ -45,7 +45,7 @@ test('document API refuses Start Takeoff when its physical upload is missing', (
 
 test('Takeoff bridge tolerates legacy document schemas and returns operable errors', () => {
   const api = read('api/project_document_takeoff.php');
-  assert.match(api, /SHOW COLUMNS FROM/);
+  assert.match(read('core/files/takeoff_drawing_identity.php'), /SHOW COLUMNS FROM/);
   assert.match(api, /\['storage_path', 'filepath', 'file_path', 'path'\]/);
   assert.match(api, /takeoff_active_clause\(\$documentColumns\)/);
   assert.match(api, /DOCUMENT_SCHEMA_UNAVAILABLE/);

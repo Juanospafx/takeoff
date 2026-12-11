@@ -410,7 +410,10 @@
     }
 
     function activeDrawingDoc() {
-        return drawingState.documents.find(doc => Number(doc.id) === Number(drawingState.selectedDocumentId)) || drawingState.documents[0] || null;
+        if (window.ProjectState?.takeoffLinkPending) return null;
+        const id = Number(drawingState.selectedDocumentId);
+        return drawingState.documents.find(doc => doc.source === 'legacy_file' && doc.id === id)
+            || drawingState.documents.find(doc => doc.id === id) || drawingState.documents[0] || null;
     }
 
     function browsingDrawingDoc() {
@@ -9032,6 +9035,7 @@
             drawingState.browseDocumentId = Number(doc.id);
         }
         if (window.ProjectState) {
+            if (doc.source === 'legacy_file') window.ProjectState.takeoffLinkPending = null;
             window.ProjectState.selectedDocumentId = Number(doc.id);
             window.ProjectState.selectedDrawingId = Number(doc.id);
         }
@@ -9196,7 +9200,7 @@
 
     function bindDrawingDropdown() {
         drawingState.documents = drawingDocs();
-        if (!drawingState.browseDocumentId && drawingState.documents[0]) {
+        if (!window.ProjectState?.takeoffLinkPending && !drawingState.browseDocumentId && drawingState.documents[0]) {
             drawingState.browseDocumentId = drawingState.documents[0].id;
             drawingState.selectedDocumentId = drawingState.documents[0].id;
         }
@@ -9614,8 +9618,9 @@
 
     window.projectTakeoffRefreshDrawings = function (targetDocId = null) {
         drawingState.documents = drawingDocs();
+        if (window.ProjectState?.takeoffLinkPending) return;
         const preferredId = targetDocId || window.ProjectState?.selectedDocumentId;
-        const matchedDoc = preferredId ? drawingState.documents.find(doc => Number(doc.id) === Number(preferredId)) : null;
+        const matchedDoc = drawingState.documents.find(doc => doc.source === 'legacy_file' && doc.id === Number(preferredId));
         if (matchedDoc) {
             drawingState.selectedDocumentId = Number(matchedDoc.id);
             if (isImageDrawingDoc(matchedDoc)) {
@@ -9640,7 +9645,7 @@
 
     window.activateTakeoffDocument = function (documentId, pageNumber = 1, onSelected) {
         drawingState.documents = drawingDocs();
-        const doc = drawingState.documents.find(d => Number(d.id) === Number(documentId)) || drawingState.documents[0];
+        const doc = drawingState.documents.find(d => d.source === 'legacy_file' && d.id === Number(documentId));
         if (doc) selectDrawingSheet(doc, pageNumber, onSelected);
     };
 
