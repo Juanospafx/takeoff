@@ -3,6 +3,8 @@
 
     const endpoint = '../api/takeoff.php';
     const collections = ['layers', 'markers', 'segments'];
+    // In-flight or committed copies survive replacement of the action portal.
+    const unsettledCopies = new Map();
 
     async function request(url, options) {
         const response = await fetch(url, options);
@@ -260,39 +262,76 @@
 
     async function copy(options, deps, intent) {
         intent.assertContext();
-        const { srcEstId, srcDocId, drafts } = intent;
+        const { projectId, srcEstId, srcDocId, drafts } = intent;
         const dstEstId = String(options.targetEstimateId || srcEstId);
         const dstDrawingId = Number(options.targetDrawingId || 0);
         const dstPage = Math.max(1, Number(options.targetPage || 1));
-        const key = JSON.stringify([srcEstId, srcDocId, dstEstId, dstDrawingId, dstPage,
-            options.layerIds, options.targetGroupChoice, options.copyShapes]);
-        if (!drafts.has(key)) {
-            const sourceLayers = options.layerIds.map(id => deps.findLayer(id))
-                .filter(layer => layer && deps.layerBelongsToEstimate(layer, srcEstId));
-            if (!sourceLayers.length) return false;
-            let source = null;
-            if (options.copyShapes && dstDrawingId > 0) {
-                const editor = deps.takeoffWindow();
-                if (!srcDocId || typeof editor?.projectTakeoffSave !== 'function') {
-                    throw new Error('Open the source drawing before copying its measurements.');
-                }
-                const saved = await editor.projectTakeoffSave();
-                if (!saved || saved.dirtyRemaining || saved.ok === false) {
-                    throw new Error('The source drawing still has unsaved changes.');
-                }
-                intent.assertContext();
-                source = await readSnapshot(srcDocId, srcEstId);
-            }
-            drafts.set(key, prepareCopies(options, {
-                sourceLayers, srcEstId, dstEstId, dstDrawingId, dstPage
-            }, deps, source));
+        const key = JSON.stringify([projectId, srcEstId, srcDocId, dstEstId, dstDrawingId, dstPage,
+            [...options.layerIds].sort(), options.targetGroupChoice, options.copyShapes]);
+        const operation = unsettledCopies.get(key) || { draft: drafts.get(key), uncertain: false };
+        if (operation.busy) {
+            intent.uncertain = true;
+            throw new Error('This copy is still in progress. Retry here to check the same operation.');
         }
 
-        const { copies, batch } = drafts.get(key);
-        const savedLayers = dstDrawingId > 0 ? await persistBatch(dstDrawingId, dstEstId, batch, intent) : null;
-        intent.assertContext();
-        deps.publish(copies, savedLayers, { srcEstId, srcDocId, dstEstId, dstDrawingId, dstPage });
-        return true;
+        operation.busy = true;
+        unsettledCopies.set(key, operation);
+        intent.uncertain = operation.uncertain;
+        try {
+            if (!operation.draft) {
+                const sourceLayers = options.layerIds.map(id => deps.findLayer(id))
+                    .filter(layer => layer && deps.layerBelongsToEstimate(layer, srcEstId));
+                if (!sourceLayers.length) return false;
+                let source = null;
+                if (options.copyShapes && dstDrawingId > 0) {
+                    const editor = deps.takeoffWindow();
+                    if (!srcDocId || typeof editor?.projectTakeoffSave !== 'function') {
+                        throw new Error('Open the source drawing before copying its measurements.');
+                    }
+                    const saved = await editor.projectTakeoffSave();
+                    if (!saved || saved.dirtyRemaining || saved.ok === false) {
+                        throw new Error('The source drawing still has unsaved changes.');
+                    }
+                    intent.assertContext();
+                    source = await readSnapshot(srcDocId, srcEstId);
+                }
+                operation.draft = prepareCopies(options, {
+                    sourceLayers, srcEstId, dstEstId, dstDrawingId, dstPage
+                }, deps, source);
+            }
+
+            const { copies, batch } = operation.draft;
+            if (operation.receipt) {
+                intent.uncertain = true;
+                const current = await readDestination(dstDrawingId, dstEstId);
+                const verified = inspectBatch(current, batch);
+                if (verified.state === 'absent') {
+                    operation.receipt = null;
+                    operation.draft = null;
+                    intent.uncertain = false;
+                    throw new Error('The confirmed copy was deleted from the destination.');
+                }
+                if (verified.state !== 'complete') {
+                    throw new Error('Destination contains an incomplete copy.');
+                }
+                operation.receipt = verified.layers;
+                intent.uncertain = false;
+            } else if (dstDrawingId > 0) {
+                operation.receipt = await persistBatch(dstDrawingId, dstEstId, batch, intent);
+            }
+            intent.assertContext();
+            deps.publish(copies, operation.receipt, { srcEstId, srcDocId, dstEstId, dstDrawingId, dstPage });
+            operation.receipt = null;
+            operation.draft = null;
+            return true;
+        } finally {
+            operation.busy = false;
+            operation.uncertain = intent.uncertain;
+            if (operation.draft) drafts.set(key, operation.draft);
+            else drafts.delete(key);
+            // A verified absence can be retried in this portal or safely abandoned.
+            if (!operation.uncertain && !operation.receipt) unsettledCopies.delete(key);
+        }
     }
 
     window.TakeoffCopyController = { copy };

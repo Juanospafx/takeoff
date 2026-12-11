@@ -98,9 +98,12 @@ function setup(t, handlePost, { failedRead, sourceSeed, countMarker = false, onR
         window.qaOpenCopy = openCopyLayersModal;
         window.qaGroups = () => takeoffState.groups;
     ` + source.slice(end), context);
-    window.qaOpenCopy([sourceLayer.id]);
-    window.document.querySelector('[data-tk-copy-mode="drawing_estimate"]').click();
-    window.document.getElementById('tkCopyTargetPage').value = '2';
+    function openDrawingCopy() {
+        window.qaOpenCopy([sourceLayer.id]);
+        window.document.querySelector('[data-tk-copy-mode="drawing_estimate"]').click();
+        window.document.getElementById('tkCopyTargetPage').value = '2';
+    }
+    openDrawingCopy();
     const portal = () => window.document.querySelector('[data-takeoff-action-portal="copy"]');
     const button = () => window.document.getElementById('tkCopySubmitBtn');
 
@@ -108,6 +111,7 @@ function setup(t, handlePost, { failedRead, sourceSeed, countMarker = false, onR
         setProject: projectId => { window.ProjectState.projectId = projectId; },
         escape: () => window.document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
         openCopy: () => window.qaOpenCopy([sourceLayer.id]),
+        openDrawingCopy,
         async submit() {
             button().click();
             await click;
@@ -317,11 +321,13 @@ test('changing the project before the destination write prevents a POST', async 
 test('a late acknowledgement does not publish into a different project or close its dialog', async t => {
     let notifyWrite;
     let finishWrite;
+    let savedDestination;
     const writing = new Promise(resolve => { notifyWrite = resolve; });
     const hold = new Promise(resolve => { finishWrite = resolve; });
     const qa = setup(t, async (write, destination) => {
         notifyWrite();
         await hold;
+        savedDestination = destination;
         return commit(write, destination);
     });
 
@@ -335,4 +341,91 @@ test('a late acknowledgement does not publish into a different project or close 
     assert.deepEqual(qa.currentIds(), ['source-layer']);
     assert.deepEqual(qa.estimating, []);
     assert.equal(qa.portal(), replacement, 'late completion must not dismiss the current dialog');
+    const copiedId = qa.writes[0].layers[0].client_uid;
+    savedDestination.layers.find(layer => layer.client_uid === copiedId).quantity = 23;
+    savedDestination.revision++;
+    qa.setProject(100);
+    qa.openDrawingCopy();
+    await qa.submit();
+    assert.equal(qa.writes.length, 1, 'the acknowledged operation must survive returning to the original context');
+    assert.equal((await qa.reopenDestination()).layers.length, 2);
+    assert.equal(qa.currentLayers().find(layer => layer.id === copiedId).quantity, 23,
+        'returning to the source must use the current destination quantity');
+    assert.deepEqual(qa.estimating, ['destination']);
+    assert.equal(qa.portal(), null);
+});
+
+test('reopening a replaced dialog recovers an unresolved copy without posting it twice', async t => {
+    let denyRecovery = true;
+    const qa = setup(t, (write, destination, attempt) => {
+        const result = commit(write, destination);
+        if (attempt === 1) throw new Error('lost acknowledgement');
+        return result;
+    }, { onRead: (drawing, writes) => !(drawing === '20' && writes > 0 && denyRecovery) });
+
+    const original = qa.portal();
+    await qa.submit();
+    assert.equal(qa.writes.length, 1);
+    assertUnpublished(qa);
+    assertCopyLocked(qa, original);
+
+    qa.setProject(200);
+    qa.openCopy();
+    assert.ok(!original.isConnected, 'another workflow replaced the original portal');
+    qa.setProject(100);
+    denyRecovery = false;
+    qa.openDrawingCopy();
+    await qa.submit();
+
+    assert.equal(qa.writes.length, 1);
+    const reopened = await qa.reopenDestination();
+    assert.equal(reopened.layers.length, 2, 'existing layer plus the original copy');
+    assert.equal(reopened.segments.length, 1);
+    assert.deepEqual(qa.estimating, ['destination']);
+    assert.equal(qa.portal(), null);
+});
+
+test('returning after a late acknowledgement does not resurrect a concurrently deleted copy', async t => {
+    let notifyWrite;
+    let finishWrite;
+    let savedDestination;
+    const writing = new Promise(resolve => { notifyWrite = resolve; });
+    const hold = new Promise(resolve => { finishWrite = resolve; });
+    const qa = setup(t, async (write, destination) => {
+        const acknowledgement = commit(write, destination);
+        // Capture the response body before another request can change the stored destination.
+        const captured = response(200, await acknowledgement.json());
+        savedDestination = destination;
+        notifyWrite();
+        await hold;
+        return captured;
+    });
+
+    const pending = qa.submit();
+    await writing;
+    qa.setProject(200);
+    qa.openCopy();
+    finishWrite();
+    await pending;
+    assert.equal(qa.writes.length, 1);
+    assert.deepEqual(qa.estimating, []);
+    assert.deepEqual(qa.currentIds(), ['source-layer']);
+
+    const copiedId = qa.writes[0].layers[0].client_uid;
+    savedDestination.layers = savedDestination.layers.filter(layer => layer.client_uid !== copiedId);
+    savedDestination.segments = savedDestination.segments.filter(segment => segment.layer_client_uid !== copiedId);
+    savedDestination.revision++;
+
+    qa.setProject(100);
+    qa.openDrawingCopy();
+    const readCount = qa.reads.length;
+    await qa.submit();
+
+    assert.equal(qa.writes.length, 1, 'a deleted, previously confirmed copy must not be resent');
+    assert.ok(qa.reads.slice(readCount).some(read => read.drawing === '20' && read.action === 'state'),
+        'resuming after a context change must read the destination again');
+    assert.deepEqual(qa.currentIds(), ['source-layer'], 'the earlier acknowledgement cannot republish a deleted layer');
+    assert.deepEqual(qa.estimating, []);
+    assert.ok(qa.notices.some(notice => /deleted|removed|eliminad/i.test(notice)));
+    assert.equal((await qa.reopenDestination()).layers.some(layer => layer.client_uid === copiedId), false);
 });
